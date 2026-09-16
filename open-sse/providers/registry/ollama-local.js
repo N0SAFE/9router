@@ -178,4 +178,8 @@ export default {
     path: "/v1/embeddings",
     authType: "none",
   },
+  // Live installed-model list; {{baseUrl}} expands to the connection's custom
+  // host or http://localhost:11434. Static list above is the offline fallback.
+  modelsFetcher: { url: "{{baseUrl}}/api/tags", type: "ollama-tags" },
+  passthroughModels: true,
 };
