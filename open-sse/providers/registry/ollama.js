@@ -34,6 +34,9 @@ export default {
     { id: "clef-flash", name: "Clef Flash", kind: "systemone" },
     { id: "clef:cloud", name: "Clef (Cloud)", kind: "systemone" },
   ],
+  // Live account model list. The static list above is only an offline fallback:
+  // /api/tags is account-scoped and already excludes retired models.
+  modelsFetcher: { url: "https://ollama.com/api/tags", type: "ollama-tags", auth: "bearer" },
   serviceKinds: ["llm", "webFetch", "systemone"],
   systemoneConfig: {
     baseUrl: "https://ollama.com/v1/systemone",
