@@ -10,7 +10,9 @@ export default {
     textIcon: "OL",
     website: "https://ollama.com",
   },
-  category: "apikey",
+  category: "free",
+  authModes: ["apikey"],
+  keyOptional: true,
   transport: {
     baseUrl: "http://localhost:11434/v1/chat/completions",
     format: "openai",
