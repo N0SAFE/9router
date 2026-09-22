@@ -70,6 +70,9 @@ const DEFAULT_SETTINGS = {
   customPrompt: "",
   // REA allow: replace built-in security-policy paragraphs with REA guidance.
   reaAllowEnabled: false,
+  // Model (or combo) the local upgrade agent runs with:
+  // `opencode run --model 9router/<upgradeModel>`.
+  upgradeModel: "",
   pxpipeEnabled: false,
   pxpipeAutoInstall: true,
   pxpipeMinChars: 25000,
