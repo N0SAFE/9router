@@ -42,11 +42,16 @@ services:
         required: false
     environment:
       DATA_DIR: /app/data
+      # The entrypoint drops privileges without a login shell, so HOME stays
+      # /root (unwritable for the node user) — Headroom then crashes reading
+      # ~/.headroom/config. Match the mounted 9router-home volume instead.
+      HOME: /home/node
       PORT: "20128"
       HOSTNAME: "0.0.0.0"
       NODE_ENV: production
-      # Managed Headroom proxy runs inside this container (loopback).
-      HEADROOM_URL: http://127.0.0.1:8787
+      # Managed Headroom proxy runs inside this container (loopback, non-default
+      # port so a host process squatting 8787 cannot block it under host networking).
+      HEADROOM_URL: http://127.0.0.1:18787
       BASE_URL: http://localhost:20128
       NEXT_PUBLIC_BASE_URL: http://localhost:20128
       # Upgrade agent (opencode): config/state live in the data volume.
