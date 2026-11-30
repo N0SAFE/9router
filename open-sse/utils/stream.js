@@ -167,10 +167,11 @@ export function createSSEStream(options = {}) {
     }
 
     if (onStreamComplete) {
+      const completedToolCalls = accumulatedToolCalls.filter((call) => call?.name || call?.arguments);
       onStreamComplete({
         content: accumulatedContent,
         thinking: accumulatedThinking,
-        toolCalls: accumulatedToolCalls.filter((call) => call?.name || call?.arguments)
+        ...(completedToolCalls.length ? { toolCalls: completedToolCalls } : {}),
       }, finalUsage, ttftAt);
     }
   };
