@@ -17,7 +17,7 @@
 #   HEADROOM_EXTRAS  `proxy,code,ml` (default: full compression pipeline) or
 #                    `proxy,code` to skip the multi-hundred-MB torch stack.
 #   TORCH_INDEX_URL  CPU torch wheel index used when `ml` is enabled.
-ARG NODE_IMAGE=node:22-bookworm-slim
+ARG NODE_IMAGE=node:22.23.4-bookworm-slim
 ARG NPM_REGISTRY=https://registry.npmjs.org/
 ARG APP_VERSION=unknown
 ARG HEADROOM_EXTRAS=proxy,code,ml
@@ -52,6 +52,24 @@ COPY . ./
 ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
+# https://github.com/decolua/9router/issues/5245
+# wreq-js and playwright-core are lazy runtime dependencies (loaded by
+# lazyRuntime.js via createRequire). Next standalone tracing does not include
+# them, so OpenCode Free fails with HTTP 502 ("resolve is undefined").
+# Install them (with their native bindings/transitive deps) in an isolated dir
+# so the runner stage can copy them into /app/node_modules.
+RUN --mount=type=cache,target=/root/.npm \
+    mkdir -p /opt/lazy-runtime && cd /opt/lazy-runtime && \
+    npm init -y >/dev/null && \
+    npm install --no-save \
+      --registry="${NPM_REGISTRY}" \
+      --fetch-retries=5 \
+      --fetch-retry-factor=2 \
+      --fetch-retry-mintimeout=10000 \
+      --fetch-retry-maxtimeout=120000 \
+      --fetch-timeout=300000 \
+      wreq-js playwright-core
+
 FROM base AS runner
 ARG APP_VERSION
 ARG HEADROOM_EXTRAS
@@ -67,7 +85,7 @@ ENV NODE_ENV=production \
     DATA_DIR=/app/data
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 python3-venv \
+  && apt-get install -y --no-install-recommends python3 python3-venv ffmpeg \
   && rm -rf /var/lib/apt/lists/*
 
 # Headroom lives in a dedicated venv (never the system Python). The dashboard
@@ -143,6 +161,9 @@ COPY --from=builder /app/node_modules/next ./node_modules/next
 COPY --from=builder /app/node_modules/sql.js ./node_modules/sql.js
 # node-machine-id is createRequire-loaded at runtime; tracing omits it.
 COPY --from=builder /app/node_modules/node-machine-id ./node_modules/node-machine-id
+# wreq-js + playwright-core (and deps) are lazy-loaded at runtime and omitted by
+# tracing. See https://github.com/decolua/9router/issues/5245
+COPY --from=builder /opt/lazy-runtime/node_modules/. ./node_modules/
 # Native SQLite driver preferred by src/lib/db/driver.js when present; without it
 # the app silently downgrades to node:sqlite/sql.js.
 COPY --from=builder /app/node_modules/better-sqlite3 ./node_modules/better-sqlite3
