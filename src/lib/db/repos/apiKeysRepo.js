@@ -2,7 +2,8 @@ import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "../driver.js";
 import { keyAccessFromColumns, keyAccessToColumns } from "@/shared/utils/keyAccess.js";
 import { KEY_ACCESS_UNRESTRICTED } from "@/shared/constants/keyAccess.js";
-import { isKeyExpired, limitPeriodBounds } from "@/shared/utils/keyLimits.js";
+import { isKeyExpired } from "@/shared/utils/keyLimits.js";
+import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 
 function limitFromColumns(row) {
   if (!row.limitType || !(row.limitValue > 0)) return null;
@@ -23,9 +24,12 @@ function rowToKey(row) {
     machineId: row.machineId,
     isActive: row.isActive === 1 || row.isActive === true,
     createdAt: row.createdAt,
+    // Two per-key access representations coexist: upstream's flat access columns
+    // and this fork's JSON policy blob (used by @/lib/keys/* enforcement).
     access: keyAccessFromColumns(row.accessRestricted, row.accessAllow),
     limit: limitFromColumns(row),
     expiresAt: row.expiresAt || null,
+    policies: parseJson(row.policies, null),
   };
 }
 
@@ -41,15 +45,15 @@ export async function getApiKeyById(id) {
   return rowToKey(row);
 }
 
-// Used by the /v1 handlers to read the presented key's access settings.
+// Full key row (incl. access + policies) by the raw key value — used by the /v1 handlers.
 export async function getApiKeyByKey(key) {
-  if (!key) return null;
+  if (!key || typeof key !== "string") return null;
   const db = await getAdapter();
   const row = db.get(`SELECT * FROM apiKeys WHERE key = ?`, [key]);
   return rowToKey(row);
 }
 
-export async function createApiKey(name, machineId, limits = {}) {
+export async function createApiKey(name, machineId, limits = {}, policies = null) {
   if (!machineId) throw new Error("machineId is required");
   const db = await getAdapter();
   const { generateApiKeyWithMachine } = await import("@/shared/utils/apiKey");
@@ -65,12 +69,13 @@ export async function createApiKey(name, machineId, limits = {}) {
     access: { restricted: false, allow: [] },
     limit: limits.limit || null,
     expiresAt: limits.expiresAt || null,
+    policies,
   };
   const cols = keyAccessToColumns(KEY_ACCESS_UNRESTRICTED);
   db.run(
-    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, note, limitType, limitValue, limitReset, expiresAt) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt, accessRestricted, accessAllow, note, limitType, limitValue, limitReset, expiresAt, policies) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [apiKey.id, apiKey.key, apiKey.name, apiKey.machineId, 1, apiKey.createdAt, cols.accessRestricted, cols.accessAllow, apiKey.note,
-      ...limitToColumns(apiKey.limit), apiKey.expiresAt]
+      ...limitToColumns(apiKey.limit), apiKey.expiresAt, stringifyJson(policies)]
   );
   return apiKey;
 }
@@ -84,9 +89,9 @@ export async function updateApiKey(id, data) {
     const merged = { ...rowToKey(row), ...data };
     const cols = keyAccessToColumns(merged.access);
     db.run(
-      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, accessRestricted = ?, accessAllow = ?, note = ?, limitType = ?, limitValue = ?, limitReset = ?, expiresAt = ? WHERE id = ?`,
+      `UPDATE apiKeys SET key = ?, name = ?, machineId = ?, isActive = ?, accessRestricted = ?, accessAllow = ?, note = ?, limitType = ?, limitValue = ?, limitReset = ?, expiresAt = ?, policies = ? WHERE id = ?`,
       [merged.key, merged.name, merged.machineId, merged.isActive ? 1 : 0, cols.accessRestricted, cols.accessAllow, merged.note || null,
-        ...limitToColumns(merged.limit), merged.expiresAt || null, id]
+        ...limitToColumns(merged.limit), merged.expiresAt || null, stringifyJson(merged.policies ?? null), id]
     );
     result = rowToKey(db.get(`SELECT * FROM apiKeys WHERE id = ?`, [id]));
   });

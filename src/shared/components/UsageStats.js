@@ -20,6 +20,8 @@ const ProviderTopology = dynamic(() => import("@/app/(dashboard)/dashboard/usage
 const UsageChart = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/UsageChart"), { ssr: false });
 const ProviderBarChart = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/ProviderBarChart"), { ssr: false });
 const TopModelsChart = dynamic(() => import("@/app/(dashboard)/dashboard/usage/components/TopModelsChart"), { ssr: false });
+import UsageFilterBar from "@/app/(dashboard)/dashboard/usage/components/UsageFilterBar";
+import { useUsageFilters } from "@/app/(dashboard)/dashboard/usage/components/useUsageFilters";
 
 function timeAgo(timestamp) {
   const diff = Math.floor((Date.now() - new Date(timestamp)) / 1000);
@@ -41,15 +43,103 @@ function TimeAgo({ timestamp }) {
   return <>{timeAgo(timestamp)}</>;
 }
 
-function RecentRequests({ requests = [] }) {
+function RecentRequests({ requests = [], onSelect }) {
+  const router = useRouter();
+  const [tab, setTab] = useState("recent");
+  const [liveSessions, setLiveSessions] = useState([]);
+
+  useEffect(() => {
+    if (tab !== "live") return undefined;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const response = await fetch("/api/usage/sessions?limit=20", { cache: "no-store" });
+        const payload = await response.json();
+        if (!cancelled) {
+          setLiveSessions((payload.sessions || []).filter((entry) => entry.live || entry.generating).slice(0, 20));
+        }
+      } catch {
+        // keep the previous list
+      }
+    };
+    void load();
+    const timer = setInterval(load, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [tab]);
+
+  const openSession = (sessionId) => {
+    const params = new URLSearchParams({ tab: "sessions", session: sessionId });
+    router.push(`/dashboard/usage?${params.toString()}`, { scroll: false });
+  };
+
   return (
     <Card className="flex min-w-0 flex-col overflow-hidden" padding="sm" style={{ height: 480 }}>
-      {/* Header */}
-      <div className="px-1 py-2 border-b border-border shrink-0">
-        <span className="text-xs font-semibold text-text-muted uppercase tracking-wide">Recent Requests</span>
+      {/* Header with tabs: recent requests / live sessions */}
+      <div className="flex items-center justify-between gap-2 px-1 py-1.5 border-b border-border shrink-0">
+        <div className="flex items-center gap-1 rounded-lg border border-border bg-bg-subtle p-0.5">
+          {[
+            { value: "recent", label: "Recent" },
+            { value: "live", label: "Live sessions" },
+          ].map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              onClick={() => setTab(option.value)}
+              className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                tab === option.value ? "bg-surface text-text-main shadow-sm" : "text-text-muted hover:text-text"
+              }`}
+            >
+              {option.label}
+              {option.value === "live" && liveSessions.length > 0 ? (
+                <span className="ml-1 rounded-full bg-success/15 px-1 text-[9px] text-success">{liveSessions.length}</span>
+              ) : null}
+            </button>
+          ))}
+        </div>
+        <span className="text-[10px] text-text-subtle">{tab === "live" ? "click to attach" : "click to inspect"}</span>
       </div>
 
-      {!requests.length ? (
+      {tab === "live" ? (
+        liveSessions.length === 0 ? (
+          <div className="flex-1 flex items-center justify-center text-text-muted text-sm">No running sessions.</div>
+        ) : (
+          <div className="flex-1 overflow-y-auto">
+            <ul className="divide-y divide-border/50">
+              {liveSessions.map((session) => (
+                <li key={session.id}>
+                  <button
+                    type="button"
+                    onClick={() => openSession(session.id)}
+                    className="flex w-full flex-col gap-0.5 px-2 py-2 text-left transition-colors hover:bg-bg-subtle"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      {session.generating ? (
+                        <span className="material-symbols-outlined animate-spin text-[12px] text-sky-500" title="generating now">progress_activity</span>
+                      ) : (
+                        <span className="block w-1.5 h-1.5 rounded-full bg-success" title="live" />
+                      )}
+                      <span className="truncate text-xs font-medium text-text-main">
+                        {session.label || session.model || session.id}
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-2 text-[10px] text-text-muted">
+                      <span className="truncate font-mono">{session.model || "—"}</span>
+                      <span>{session.requests} req</span>
+                      {session.failures > 0 ? <span className="text-error">{session.failures} failed</span> : null}
+                      <span className="ml-auto">
+                        {session.generating ? "generating…" : <TimeAgo timestamp={session.lastAt} />}
+                      </span>
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )
+      ) : !requests.length ? (
         <div className="flex-1 flex items-center justify-center text-text-muted text-sm">No requests yet.</div>
       ) : (
         <div className="flex-1 overflow-y-auto">
@@ -57,7 +147,7 @@ function RecentRequests({ requests = [] }) {
             <thead className="sticky top-0 bg-bg z-10">
               <tr className="border-b border-border">
                 <th className="py-1.5 text-left font-semibold text-text-muted w-2"></th>
-                <th className="py-1.5 text-left font-semibold text-text-muted">Model</th>
+                <th className="py-1.5 text-left font-semibold text-text-muted">Model / Route</th>
                 <th className="py-1.5 text-right font-semibold text-text-muted whitespace-nowrap">In / Out</th>
                 <th className="py-1.5 text-right font-semibold text-text-muted">When</th>
               </tr>
@@ -66,11 +156,21 @@ function RecentRequests({ requests = [] }) {
               {requests.map((r, i) => {
                 const ok = !r.status || r.status === "ok" || r.status === "success";
                 return (
-                  <tr key={i} className="hover:bg-surface-2 transition-colors">
+                  <tr
+                    key={i}
+                    onClick={() => onSelect?.(r)}
+                    className="cursor-pointer hover:bg-bg-subtle transition-colors"
+                  >
                     <td className="py-1.5">
                       <span className={`block w-1.5 h-1.5 rounded-full ${ok ? "bg-success" : "bg-error"}`} />
                     </td>
-                    <td className="py-1.5 font-mono truncate max-w-[120px]" title={r.model}>{r.model}</td>
+                    <td className="py-1.5 truncate max-w-[160px]" title={`${r.provider || "?"} · ${r.model}`}>
+                      <span className="block font-mono truncate">{r.model}</span>
+                      <span className="block truncate text-[10px] text-text-muted">
+                        {r.provider || "?"}
+                        {r.connectionName ? ` · ${r.connectionName}` : ""}
+                      </span>
+                    </td>
                     <td className="py-1.5 text-right whitespace-nowrap">
                       <span className="text-primary">{fmt(r.promptTokens)}↑</span>
                       {" "}
@@ -84,6 +184,106 @@ function RecentRequests({ requests = [] }) {
           </table>
         </div>
       )}
+    </Card>
+  );
+}
+
+const ACTION_LABEL = {
+  fallback: "rate limit / quota",
+  capability: "model not supported",
+  "non-fallback": "request error",
+};
+
+function RoutingPanel({ period, periodMap, onDrillDown }) {
+  const router = useRouter();
+  const [data, setData] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`/api/usage/routing?period=${encodeURIComponent(period)}`)
+      .then((res) => res.json())
+      .then((payload) => { if (!cancelled && payload && !payload.error) setData(payload); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [period]);
+
+  const goToDetails = useCallback((params) => {
+    if (onDrillDown) {
+      onDrillDown(params);
+      return;
+    }
+    const query = new URLSearchParams({ tab: "details", period: periodMap?.(period) || "7d", ...params });
+    router.push(`/dashboard/usage?${query.toString()}`, { scroll: false });
+  }, [router, period, periodMap, onDrillDown]);
+
+  if (!data) return null;
+  const providers = data.providers || [];
+  const redirects = data.redirects || {};
+  const combos = data.combos || [];
+  if (providers.length === 0) return null;
+
+  return (
+    <Card className="min-w-0" padding="sm">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="material-symbols-outlined text-[18px] text-text-muted">account_tree</span>
+          <span className="text-xs font-semibold uppercase tracking-wide text-text-muted">Providers &amp; pools</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(redirects.byAction || []).map((entry) => (
+            <Badge key={entry.action} variant={entry.action === "capability" ? "warning" : "error"} size="sm">
+              {ACTION_LABEL[entry.action] || entry.action}: {entry.count}
+            </Badge>
+          ))}
+          {combos.slice(0, 4).map((combo) => (
+            <button
+              key={combo.name}
+              type="button"
+              onClick={() => goToDetails({ model: combo.name })}
+              className="rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-text-muted hover:bg-surface-3"
+              title={combo.models.map((m) => `${m.model} ${m.ok}✓/${m.failed}✗`).join("\n")}
+            >
+              combo: {combo.name}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-3">
+        {providers.slice(0, 6).map((provider) => (
+          <div key={provider.provider} className="rounded-[10px] border border-border-subtle bg-bg p-3">
+            <button
+              type="button"
+              onClick={() => goToDetails({ provider: provider.provider })}
+              className="flex w-full flex-wrap items-center gap-2 text-left"
+            >
+              <span className="font-medium text-text-main">{provider.name}</span>
+              <span className="text-xs text-text-muted">{fmt(provider.requests)} req</span>
+              <span className="text-xs text-text-muted">{fmt(provider.tokens)} tok</span>
+              {provider.failures > 0 && <span className="text-xs text-error">{provider.failures} failed</span>}
+              <span className="text-xs text-text-subtle">{provider.connections.length} account{provider.connections.length > 1 ? "s" : ""}</span>
+              <span className="material-symbols-outlined ml-auto text-[16px] text-text-subtle">chevron_right</span>
+            </button>
+            {provider.connections.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {provider.connections.slice(0, 6).map((conn) => (
+                  <button
+                    key={conn.connectionId || conn.name}
+                    type="button"
+                    onClick={() => conn.connectionId && goToDetails({ provider: provider.provider, connectionId: conn.connectionId })}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-surface-2 px-2 py-0.5 text-[11px] text-text-muted hover:bg-surface-3"
+                    title={`last used ${timeAgo(conn.lastUsed)}`}
+                  >
+                    <span className={`size-1.5 rounded-full ${conn.failures > 0 ? "bg-warning" : "bg-success"}`} />
+                    {conn.name}
+                    <span className="text-text-subtle">{fmt(conn.requests)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
     </Card>
   );
 }
@@ -203,9 +403,14 @@ const PERIODS = [
   { value: "all", label: "All" },
 ];
 
+// Overview periods → Details tab periods
+const DETAIL_PERIOD = { today: "24h", "24h": "24h", "7d": "7d", "30d": "30d", "60d": "all" };
+const toDetailPeriod = (value) => DETAIL_PERIOD[value] || "7d";
+
 export default function UsageStats({ period: periodProp, setPeriod: setPeriodProp, hidePeriodSelector = false } = {}) {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { filters, queryString, patchFilters, clearFilters, activeCount } = useUsageFilters();
 
   const sortBy = searchParams.get("sortBy") || "rawModel";
   const sortOrder = searchParams.get("sortOrder") || "asc";
@@ -235,21 +440,33 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
         for (const node of (nodesData?.nodes || [])) {
           nodeNameMap[node.id] = node.name;
         }
-        const seen = new Set();
-        const unique = (d?.connections || []).filter((c) => {
-          if (c.isActive === false) return false;
-          if (!isLLMProvider(c.provider)) return false;
-          if (AI_PROVIDERS[c.provider]?.hidden) return false;
-          if (seen.has(c.provider)) return false;
-          seen.add(c.provider);
-          return true;
-        }).map((c) => ({
-          ...c,
-          nodeName: nodeNameMap[c.provider] || null,
-        }));
+        const grouped = new Map();
+        for (const connection of d?.connections || []) {
+          if (connection.isActive === false || !isLLMProvider(connection.provider)) continue;
+          if (AI_PROVIDERS[connection.provider]?.hidden) continue;
+          const provider = connection.provider;
+          const entry = grouped.get(provider) || {
+            provider,
+            name: connection.displayName || connection.name || connection.email || provider,
+            nodeName: nodeNameMap[provider] || null,
+            connections: [],
+          };
+          entry.connections.push({
+            connectionId: connection.id,
+            name: connection.displayName || connection.name || connection.email || connection.id,
+            requests: 0,
+            tokens: 0,
+            failures: 0,
+            testStatus: connection.testStatus || null,
+            cooldownUntil: connection.rateLimitedUntil || null,
+          });
+          grouped.set(provider, entry);
+        }
+        const unique = [...grouped.values()];
+        const seen = new Set(grouped.keys());
         const noAuthProviders = Object.values(FREE_PROVIDERS)
           .filter((p) => p.noAuth && !p.hidden && !seen.has(p.id) && isLLMProvider(p.id))
-          .map((p) => ({ provider: p.id, name: p.name }));
+          .map((p) => ({ provider: p.id, name: p.name, connections: [] }));
         setProviders([...unique, ...noAuthProviders]);
       })
       .catch(() => {});
@@ -265,7 +482,8 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
       setFetching(true);
     }
 
-    fetch(`/api/usage/stats?period=${period}`)
+    const suffix = queryString ? `&${queryString}` : "";
+    fetch(`/api/usage/stats?period=${period}${suffix}`, { cache: "no-store" })
       .then((r) => r.ok ? r.json() : null)
       .then((data) => {
         if (data) {
@@ -278,7 +496,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
         setLoading(false);
         setFetching(false);
       });
-  }, [period]);
+  }, [period, queryString]);
 
   // SSE connection - real-time updates for activeRequests + recentRequests only
   useEffect(() => {
@@ -439,6 +657,11 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
 
   if (!stats && !loading) return <div className="text-text-muted">Failed to load usage statistics.</div>;
 
+  const drillDown = (params) => {
+    const query = new URLSearchParams({ tab: "details", period: toDetailPeriod(period), ...params });
+    router.push(`/dashboard/usage?${query.toString()}`, { scroll: false });
+  };
+
   const spinner = (
     <div className="flex items-center justify-center py-12 text-text-muted">
       <span className="material-symbols-outlined text-[32px] animate-spin">progress_activity</span>
@@ -446,7 +669,18 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
   );
 
   return (
-    <div className="flex min-w-0 flex-col gap-6">
+    <div className="flex min-w-0 flex-col gap-4">
+      {/* Global filters — shared with the Details tab through the URL */}
+      <div className="sticky top-0 z-20 flex flex-wrap items-center gap-2 rounded-xl border border-border-subtle bg-surface/85 px-2 py-1.5 backdrop-blur">
+        <span className="material-symbols-outlined text-[16px] text-text-muted">filter_alt</span>
+        <UsageFilterBar period={period} filters={filters} onPatch={patchFilters} onClear={clearFilters} />
+        {activeCount > 0 && (
+          <span className="ml-auto text-[11px] text-text-muted">
+            {activeCount} active filter{activeCount > 1 ? "s" : ""} · cards, chart and insights follow the selection
+          </span>
+        )}
+      </div>
+
       {/* Period selector (hidden when controlled by parent) */}
       {!hidePeriodSelector && (
         <div className="flex w-full items-center gap-2 sm:w-auto sm:self-end">
@@ -479,13 +713,30 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
             activeRequests={stats.activeRequests || []}
             lastProvider={stats.recentRequests?.[0]?.provider || ""}
             errorProvider={stats.errorProvider || ""}
+            period={period}
+            onSelectProvider={(providerId) => providerId && drillDown({ provider: providerId })}
+            onSelectConnection={(connectionId, provider) =>
+              connectionId && drillDown({ connectionId, ...(provider ? { provider } : {}) })}
+            onSelectCombo={(name) => name && drillDown({ model: name })}
+            onSelectModel={(modelStr) => {
+              if (typeof modelStr !== "string" || !modelStr) return;
+              const slash = modelStr.indexOf("/");
+              if (slash > 0) drillDown({ provider: modelStr.slice(0, slash), model: modelStr.slice(slash + 1) });
+              else drillDown({ model: modelStr });
+            }}
           />
-          <RecentRequests requests={stats.recentRequests || []} />
+          <RecentRequests
+            requests={stats.recentRequests || []}
+            onSelect={(row) => drillDown({ model: row.model, ...(row.provider ? { provider: row.provider } : {}) })}
+          />
         </div>
       )}
 
+      {/* Providers, pools, redirects, combos */}
+      {loading ? spinner : <RoutingPanel period={period} periodMap={toDetailPeriod} onDrillDown={drillDown} />}
+
       {/* Token / Cost chart - sync period */}
-      {loading ? spinner : <UsageChart period={period} />}
+      {loading ? spinner : <UsageChart period={period} filters={queryString} onSelectPeriod={() => drillDown({})} />}
 
       {/* Provider and model breakdown charts */}
       {!loading && (stats.byProvider || stats.byModel) && (

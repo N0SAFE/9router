@@ -61,12 +61,17 @@ export {
 export {
   statsEmitter, trackPendingRequest, getActiveRequests,
   saveRequestUsage, getUsageHistory, getUsageStats, getChartData,
+  getUsagePerformanceRows,
   appendRequestLog, getRecentLogs,
 } from "./repos/usageRepo.js";
 
 // Request details
 export {
   saveRequestDetail, getRequestDetails, getRequestDetailById, getDistinctProviders,
+  getLastRequestDetail, getRequestDetailByClientRequestId,
+  getRequestDetailsInRange,
+  getDetailsBySession, getRecentDetailRows, getRecentImplicitDetailRows, getDetailsByImplicitKey, getDetailsByLiveKey,
+  ensureImplicitSessionKeys, ensureRequestDetailMaintenance, detailsEmitter,
 } from "./repos/requestDetailsRepo.js";
 
 // Export/import full DB

@@ -2,6 +2,15 @@ import { EventEmitter } from "events";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
 import { getMeta, setMeta } from "../helpers/metaStore.js";
+import {
+  LOCAL_NO_KEY,
+  aggregateUsageStats,
+  bucketChartRows,
+  hasActiveFilters,
+  matchesJsFilters,
+  normalizeHistoryRow,
+  resolvePeriodStart,
+} from "@/lib/usage/usageFilters.js";
 
 function maskApiKey(key) {
   if (!key || typeof key !== "string") return null;
@@ -112,7 +121,7 @@ async function getConnectionMapCached() {
     const { getProviderConnections } = await import("./connectionsRepo.js");
     const all = await getProviderConnections();
     const map = {};
-    for (const c of all) map[c.id] = c.name || c.email || c.id;
+    for (const c of all) map[c.id] = c.displayName || c.name || c.email || c.id;
     connCache.map = map;
     connCache.ts = Date.now();
   } catch {}
@@ -207,7 +216,9 @@ export async function getActiveRequests() {
         activeRequests.push({
           model: match ? match[1] : modelKey,
           provider: match ? match[2] : "unknown",
-          account: accountName, count,
+          connectionId,
+          account: accountName,
+          count,
         });
       }
     }
@@ -221,6 +232,8 @@ export async function getActiveRequests() {
       const t = e.tokens || {};
       return {
         timestamp: e.timestamp, model: e.model, provider: e.provider || "",
+        connectionId: e.connectionId || null,
+        connectionName: e.connectionId ? (connectionMap[e.connectionId] || null) : null,
         promptTokens: t.prompt_tokens || t.input_tokens || 0,
         completionTokens: t.completion_tokens || t.output_tokens || 0,
         status: e.status || "ok",
@@ -250,6 +263,11 @@ export async function saveRequestUsage(entry) {
     const tokens = entry.tokens || {};
     const promptTokens = tokens.prompt_tokens || tokens.input_tokens || 0;
     const completionTokens = tokens.completion_tokens || tokens.output_tokens || 0;
+    // Optional small metadata (e.g. the one-line routing summary).
+    const meta = entry.meta && typeof entry.meta === "object" ? entry.meta : {};
+    // Optional latency (ms): ttft is null for non-streaming requests.
+    const ttft = Number.isFinite(entry.latency?.ttft) && entry.latency.ttft > 0 ? Math.round(entry.latency.ttft) : null;
+    const total = Number.isFinite(entry.latency?.total) && entry.latency.total > 0 ? Math.round(entry.latency.total) : null;
 
     let inserted = false;
 
@@ -257,7 +275,7 @@ export async function saveRequestUsage(entry) {
     // better-sqlite3 is sync → no JS yield mid-transaction → no race in same process.
     db.transaction(() => {
       const existing = db.get(
-        `SELECT id, endpoint FROM usageHistory
+        `SELECT id, endpoint, latencyTtft, latencyTotal FROM usageHistory
          WHERE timestamp = ?
            AND COALESCE(provider, '') = COALESCE(?, '')
            AND COALESCE(model, '') = COALESCE(?, '')
@@ -277,16 +295,24 @@ export async function saveRequestUsage(entry) {
         if (!existing.endpoint && entry.endpoint) {
           db.run(`UPDATE usageHistory SET endpoint = ? WHERE id = ?`, [entry.endpoint, existing.id]);
         }
+        if ((total || ttft) && !existing.latencyTotal && !existing.latencyTtft) {
+          db.run(`UPDATE usageHistory SET latencyTtft = ?, latencyTotal = ? WHERE id = ?`, [ttft, total, existing.id]);
+        }
+        if (Object.keys(meta).length > 0) {
+          const row = db.get(`SELECT meta FROM usageHistory WHERE id = ?`, [existing.id]);
+          const current = parseJson(row?.meta, {});
+          db.run(`UPDATE usageHistory SET meta = ? WHERE id = ?`, [stringifyJson({ ...current, ...meta }), existing.id]);
+        }
         return;
       }
 
       db.run(
-        `INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usageHistory(timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, cost, status, tokens, meta, latencyTtft, latencyTotal) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           entry.timestamp, entry.provider || null, entry.model || null,
           entry.connectionId || null, entry.apiKey || null, entry.endpoint || null,
           promptTokens, completionTokens, entry.cost || 0, entry.status || "ok",
-          stringifyJson(tokens), stringifyJson({}),
+          stringifyJson(tokens), stringifyJson(meta), ttft, total,
         ]
       );
 
@@ -322,17 +348,24 @@ export async function getUsageHistory(filter = {}) {
 
   if (filter.provider) { conds.push("provider = ?"); params.push(filter.provider); }
   if (filter.model) { conds.push("model = ?"); params.push(filter.model); }
+  if (filter.connectionId) { conds.push("connectionId = ?"); params.push(filter.connectionId); }
+  if (filter.status) { conds.push("status = ?"); params.push(filter.status); }
+  if (filter.apiKey) { conds.push("apiKey = ?"); params.push(filter.apiKey); }
   if (filter.startDate) { conds.push("timestamp >= ?"); params.push(new Date(filter.startDate).toISOString()); }
   if (filter.endDate) { conds.push("timestamp <= ?"); params.push(new Date(filter.endDate).toISOString()); }
 
   const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
-  const rows = db.all(`SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens FROM usageHistory ${where} ORDER BY id ASC`, params);
+  const rows = db.all(`SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens, meta FROM usageHistory ${where} ORDER BY id ASC`, params);
 
-  return rows.map((r) => ({
-    timestamp: r.timestamp, provider: r.provider, model: r.model,
-    connectionId: r.connectionId, apiKeyMasked: maskApiKey(r.apiKey), endpoint: r.endpoint,
-    cost: r.cost, status: r.status, tokens: parseJson(r.tokens, {}),
-  }));
+  return rows.map((r) => {
+    const meta = parseJson(r.meta, {});
+    return {
+      timestamp: r.timestamp, provider: r.provider, model: r.model,
+      connectionId: r.connectionId, apiKeyMasked: maskApiKey(r.apiKey), endpoint: r.endpoint,
+      cost: r.cost, status: r.status, tokens: parseJson(r.tokens, {}),
+      routingSummary: typeof meta.routing === "string" ? meta.routing : null,
+    };
+  });
 }
 
 function loadDaysInRange(adapter, maxDays) {
@@ -345,7 +378,12 @@ function loadDaysInRange(adapter, maxDays) {
   return adapter.all(`SELECT dateKey, data FROM usageDaily WHERE dateKey >= ? ORDER BY dateKey ASC`, [cutoffKey]);
 }
 
-export async function getUsageStats(period = "all") {
+export async function getUsageStats(period = "all", filters = null) {
+  // Aggregated rollups cannot answer status/search/api-key filters, so a
+  // filtered request rebuilds the aggregates from raw history rows instead.
+  if (filters && hasActiveFilters(filters)) {
+    return getFilteredUsageStats(period, filters);
+  }
   const db = await getAdapter();
 
   const [{ getProviderConnections }, { getApiKeys }, { getProviderNodes }] = await Promise.all([
@@ -373,13 +411,15 @@ export async function getUsageStats(period = "all") {
   }
 
   // recentRequests from live history (last 100 entries enough for 20 deduped)
-  const recentRows = db.all(`SELECT timestamp, provider, model, tokens, status FROM usageHistory ORDER BY id DESC LIMIT 100`);
+  const recentRows = db.all(`SELECT timestamp, provider, model, connectionId, tokens, status FROM usageHistory ORDER BY id DESC LIMIT 100`);
   const seen = new Set();
   const recentRequests = recentRows
     .map((r) => {
       const t = parseJson(r.tokens, {}) || {};
       return {
         timestamp: r.timestamp, model: r.model, provider: r.provider || "",
+        connectionId: r.connectionId || null,
+        connectionName: r.connectionId ? (connectionMap[r.connectionId] || null) : null,
         promptTokens: t.prompt_tokens || t.input_tokens || 0,
         completionTokens: t.completion_tokens || t.output_tokens || 0,
         cachedTokens: t.cached_tokens || t.cache_read_input_tokens || 0,
@@ -416,7 +456,9 @@ export async function getUsageStats(period = "all") {
         stats.activeRequests.push({
           model: match ? match[1] : modelKey,
           provider: match ? match[2] : "unknown",
-          account: accountName, count,
+          connectionId,
+          account: accountName,
+          count,
         });
       }
     }
@@ -672,7 +714,198 @@ export async function getUsageStats(period = "all") {
   return stats;
 }
 
-export async function getChartData(period = "7d") {
+/* ------------------------------------------------------------------------- *
+ * Filtered usage views (provider/model/connection/status/key/endpoint/search)
+ * ------------------------------------------------------------------------- */
+
+async function loadStatsLookups() {
+  const [{ getProviderConnections }, { getApiKeys }, { getProviderNodes }] = await Promise.all([
+    import("./connectionsRepo.js"),
+    import("./apiKeysRepo.js"),
+    import("./nodesRepo.js"),
+  ]);
+  const connectionMap = {};
+  try {
+    for (const c of await getProviderConnections()) connectionMap[c.id] = c.name || c.email || c.id;
+  } catch { /* no connections */ }
+  const apiKeyMap = {};
+  try {
+    for (const k of await getApiKeys()) apiKeyMap[k.key] = { name: k.name, id: k.id, createdAt: k.createdAt };
+  } catch { /* no keys */ }
+  const providerNodeNameMap = {};
+  try {
+    for (const n of await getProviderNodes()) if (n.id && n.name) providerNodeNameMap[n.id] = n.name;
+  } catch { /* no nodes */ }
+  return { connectionMap, apiKeyMap, providerNodeNameMap };
+}
+
+/** Resolve filters.apiKeyId (key id, name or "local-no-key") to the raw key. */
+async function resolveApiKeyRaw(filters = {}) {
+  if (filters.apiKey) return filters.apiKey;
+  if (!filters.apiKeyId || filters.apiKeyId === LOCAL_NO_KEY) return null;
+  try {
+    const { getApiKeys } = await import("./apiKeysRepo.js");
+    const keys = await getApiKeys();
+    const found = keys.find((k) => k.id === filters.apiKeyId || k.name === filters.apiKeyId);
+    return found?.key || null;
+  } catch {
+    return null;
+  }
+}
+
+const FILTERED_ROW_LIMIT = 100_000;
+
+async function loadFilteredHistoryRows(db, { periodStart, endDate, filters = {} }) {
+  const conds = [];
+  const params = [];
+  if (periodStart) { conds.push("timestamp >= ?"); params.push(periodStart); }
+  if (endDate) { conds.push("timestamp <= ?"); params.push(new Date(endDate).toISOString()); }
+  if (filters.provider) { conds.push("provider = ?"); params.push(filters.provider); }
+  if (filters.model) { conds.push("model = ?"); params.push(filters.model); }
+  if (filters.connectionId) { conds.push("connectionId = ?"); params.push(filters.connectionId); }
+  if (filters.status) {
+    if (filters.status === "success") {
+      conds.push("(status IS NULL OR status IN ('ok', 'success'))");
+    } else if (filters.status === "failed") {
+      conds.push("status IS NOT NULL AND status NOT IN ('ok', 'success')");
+    } else {
+      conds.push("status = ?");
+      params.push(filters.status);
+    }
+  }
+  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  const rows = db.all(
+    `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, cost, status, tokens,
+            promptTokens, completionTokens
+     FROM usageHistory ${where} ORDER BY id DESC LIMIT ${FILTERED_ROW_LIMIT}`,
+    params
+  );
+  return rows.map((row) => normalizeHistoryRow({ ...row, tokens: parseJson(row.tokens, {}) }));
+}
+
+function buildLastTenMinutes(rows, now = Date.now()) {
+  const hourMs = 60 * 1000;
+  const currentMinuteStart = Math.floor(now / hourMs) * hourMs;
+  const buckets = [];
+  const bucketMap = new Map();
+  for (let i = 0; i < 10; i += 1) {
+    const ts = currentMinuteStart - (9 - i) * hourMs;
+    const bucket = { requests: 0, promptTokens: 0, completionTokens: 0, cost: 0 };
+    bucketMap.set(ts, bucket);
+    buckets.push(bucket);
+  }
+  for (const row of rows) {
+    if (!row.timestamp) continue;
+    const minuteStart = Math.floor(new Date(row.timestamp).getTime() / hourMs) * hourMs;
+    const bucket = bucketMap.get(minuteStart);
+    if (!bucket) continue;
+    bucket.requests += 1;
+    bucket.promptTokens += row.promptTokens;
+    bucket.completionTokens += row.completionTokens;
+    bucket.cost += row.cost;
+  }
+  return buckets;
+}
+
+/**
+ * Rebuild the UsageStats shape from raw history rows matching the filters.
+ * Live fields (active/pending/recent/error) stay global by design.
+ */
+export async function getFilteredUsageStats(period = "all", filters = {}) {
+  const db = await getAdapter();
+  const lookups = await loadStatsLookups();
+  const periodStart = resolvePeriodStart(period);
+  const rows = await loadFilteredHistoryRows(db, { periodStart, endDate: filters.endDate, filters });
+  const apiKeyRaw = await resolveApiKeyRaw(filters);
+  const filteredRows = rows.filter((row) => matchesJsFilters(row, filters, { apiKeyRaw }));
+
+  const stats = aggregateUsageStats(filteredRows, lookups);
+  const live = await getActiveRequests();
+  stats.pending = pendingRequests;
+  stats.activeRequests = live.activeRequests;
+  stats.recentRequests = live.recentRequests;
+  stats.errorProvider = live.errorProvider;
+  stats.last10Minutes = buildLastTenMinutes(filteredRows);
+  return stats;
+}
+
+/** Chart buckets for the filtered view (daily rollups carry no filters). */
+export async function getFilteredChartData(period = "7d", filters = {}) {
+  const db = await getAdapter();
+  const periodStart = resolvePeriodStart(period);
+  const rows = await loadFilteredHistoryRows(db, { periodStart, endDate: filters.endDate, filters });
+  const apiKeyRaw = await resolveApiKeyRaw(filters);
+  const filteredRows = rows.filter((row) => matchesJsFilters(row, filters, { apiKeyRaw }));
+  return bucketChartRows(filteredRows, { period });
+}
+
+/* ------------------------------------------------------------------------- *
+ * Performance rows (tokens + latency) for throughput analytics
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Rows for the Performance tab: tokens, cost, status and latency. Latency is
+ * captured per request since the performance release; rows recorded earlier
+ * carry nulls unless backfillUsageLatency() matched them.
+ */
+export async function getUsagePerformanceRows(filter = {}, limit = 50000) {
+  const db = await getAdapter();
+  const conds = [];
+  const params = [];
+
+  if (filter.provider) { conds.push("provider = ?"); params.push(filter.provider); }
+  if (filter.model) { conds.push("model = ?"); params.push(filter.model); }
+  if (filter.connectionId) { conds.push("connectionId = ?"); params.push(filter.connectionId); }
+  if (filter.apiKey) { conds.push("apiKey = ?"); params.push(filter.apiKey); }
+  if (filter.status) {
+    if (filter.status === "success") {
+      conds.push("(status IS NULL OR status IN ('ok', 'success'))");
+    } else if (filter.status === "failed") {
+      conds.push("status IS NOT NULL AND status NOT IN ('ok', 'success')");
+    } else {
+      conds.push("status = ?");
+      params.push(filter.status);
+    }
+  }
+  if (filter.startDate) { conds.push("timestamp >= ?"); params.push(new Date(filter.startDate).toISOString()); }
+  if (filter.endDate) { conds.push("timestamp <= ?"); params.push(new Date(filter.endDate).toISOString()); }
+
+  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  const capped = Math.max(1, Math.min(Number(limit) || 50000, 200000));
+  const rows = db.all(
+    `SELECT timestamp, provider, model, connectionId, apiKey, endpoint, status,
+            promptTokens, completionTokens, cost, tokens, latencyTtft, latencyTotal
+     FROM usageHistory ${where} ORDER BY id DESC LIMIT ${capped}`,
+    params
+  );
+
+  return rows.map((row) => {
+    const tokens = parseJson(row.tokens, {}) || {};
+    const promptTokens = tokens.prompt_tokens ?? row.promptTokens ?? 0;
+    const completionTokens = tokens.completion_tokens ?? row.completionTokens ?? 0;
+    return {
+      timestamp: row.timestamp,
+      provider: row.provider || null,
+      model: row.model || null,
+      connectionId: row.connectionId || null,
+      apiKey: row.apiKey || null,
+      endpoint: row.endpoint || null,
+      status: row.status || "ok",
+      promptTokens,
+      completionTokens,
+      cachedTokens: tokens.cached_tokens ?? tokens.cache_read_input_tokens ?? 0,
+      reasoningTokens: tokens.reasoning_tokens ?? 0,
+      costUsd: Number(row.cost) || 0,
+      ttft: Number(row.latencyTtft) > 0 ? Number(row.latencyTtft) : null,
+      total: Number(row.latencyTotal) > 0 ? Number(row.latencyTotal) : null,
+    };
+  });
+}
+
+export async function getChartData(period = "7d", filters = null) {
+  if (filters && hasActiveFilters(filters)) {
+    return getFilteredChartData(period, filters);
+  }
   const db = await getAdapter();
   const now = Date.now();
 
@@ -786,7 +1019,7 @@ export async function getRecentLogs(limit = 200) {
   try {
     const db = await getAdapter();
     const rows = db.all(
-      `SELECT timestamp, provider, model, connectionId, promptTokens, completionTokens, status, tokens FROM usageHistory ORDER BY id DESC LIMIT ?`,
+      `SELECT timestamp, provider, model, connectionId, promptTokens, completionTokens, status, tokens, meta FROM usageHistory ORDER BY id DESC LIMIT ?`,
       [limit],
     );
     if (!rows.length) return [];
@@ -806,7 +1039,9 @@ export async function getRecentLogs(limit = 200) {
       const tk = r.tokens ? parseJson(r.tokens, {}) : {};
       const sent = r.promptTokens ?? tk.prompt_tokens ?? "-";
       const received = r.completionTokens ?? tk.completion_tokens ?? "-";
-      return `${ts} | ${m} | ${p} | ${account} | ${sent} | ${received} | ${r.status || "-"}`;
+      const meta = parseJson(r.meta, {});
+      const routing = typeof meta.routing === "string" ? meta.routing : "";
+      return `${ts} | ${m} | ${p} | ${account} | ${sent} | ${received} | ${r.status || "-"} | ${routing}`;
     });
   } catch (e) {
     console.error("[usageRepo] getRecentLogs failed:", e.message);

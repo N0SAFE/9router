@@ -43,7 +43,14 @@ const DEFAULT_SETTINGS = {
   observabilityMaxRecords: 1000,
   observabilityBatchSize: 20,
   observabilityFlushIntervalMs: 5000,
-  observabilityMaxJsonSize: 5,
+  observabilityMaxJsonSize: 64,
+  // Provider-side bodies are diagnostic-only; keep them much smaller than the
+  // user-visible request/response payloads so observability cannot dominate
+  // SQLite writes and dashboard rebuilds.
+  observabilityProviderMaxJsonSize: 8,
+  // "digest" (default) exposes bounded previews (roles, sizes, short snippets)
+  // in the Usage detail drawer; "none" keeps payloads fully redacted.
+  observabilityContentMode: "digest",
   outboundProxyEnabled: false,
   outboundProxyUrl: "",
   outboundNoProxy: "",
@@ -51,6 +58,10 @@ const DEFAULT_SETTINGS = {
   dnsToolEnabled: {},
   rtkEnabled: true,
   headroomEnabled: false,
+  // "compress" = POST /v1/compress (messages only, fail-open);
+  // "pipeline" = route outbound inference through the Headroom proxy for the
+  // full pipeline (tools/system/output shaping). Requires headroomEnabled.
+  headroomMode: "compress",
   headroomUrl: DEFAULT_HEADROOM_URL,
   headroomCompressUserMessages: false,
   headroomTimeoutMs: 3000,
@@ -63,6 +74,9 @@ const DEFAULT_SETTINGS = {
   customPrompt: "",
   // REA allow: replace built-in security-policy paragraphs with REA guidance.
   reaAllowEnabled: false,
+  // Model (or combo) the local upgrade agent runs with:
+  // `opencode run --model 9router/<upgradeModel>`.
+  upgradeModel: "",
   pxpipeEnabled: false,
   pxpipeAutoInstall: true,
   pxpipeMinChars: 25000,

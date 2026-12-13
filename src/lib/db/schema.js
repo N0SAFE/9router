@@ -84,7 +84,9 @@ export const TABLES = {
       isActive: "INTEGER DEFAULT 1",
       createdAt: "TEXT NOT NULL",
       // Per-key access control. Additive columns, picked up by
-      // syncSchemaFromTables() on boot; existing rows read as unrestricted (0).
+      // syncSchemaFromTables() on boot; existing rows read as unrestricted (0 / null).
+      // accessRestricted/accessAllow is upstream's flat shape; policies is the
+      // fork's JSON policy blob used by @/lib/keys/* enforcement. Both are kept.
       accessRestricted: "INTEGER DEFAULT 0",
       accessAllow: "TEXT",
       note: "TEXT",
@@ -93,6 +95,7 @@ export const TABLES = {
       limitValue: "REAL",
       limitReset: "TEXT",
       expiresAt: "TEXT",
+      policies: "TEXT",
     },
     indexes: ["CREATE INDEX IF NOT EXISTS idx_ak_key ON apiKeys(key)"],
   },
@@ -131,6 +134,8 @@ export const TABLES = {
       status: "TEXT",
       tokens: "TEXT",
       meta: "TEXT",
+      latencyTtft: "INTEGER",
+      latencyTotal: "INTEGER",
     },
     indexes: [
       "CREATE INDEX IF NOT EXISTS idx_uh_ts ON usageHistory(timestamp DESC)",
@@ -154,6 +159,12 @@ export const TABLES = {
       model: "TEXT",
       connectionId: "TEXT",
       status: "TEXT",
+      sessionId: "TEXT",
+      // Derived indexes keep implicit-session payloads off the full detail ring.
+      // They are nullable so existing rows remain valid until the lazy backfill.
+      implicitKey: "TEXT",
+      liveKey: "TEXT",
+      label: "TEXT",
       data: "TEXT NOT NULL",
     },
     indexes: [
@@ -161,6 +172,9 @@ export const TABLES = {
       "CREATE INDEX IF NOT EXISTS idx_rd_provider ON requestDetails(provider)",
       "CREATE INDEX IF NOT EXISTS idx_rd_model ON requestDetails(model)",
       "CREATE INDEX IF NOT EXISTS idx_rd_conn ON requestDetails(connectionId)",
+      "CREATE INDEX IF NOT EXISTS idx_rd_session_ts ON requestDetails(sessionId, timestamp)",
+      "CREATE INDEX IF NOT EXISTS idx_rd_implicit_ts ON requestDetails(implicitKey, timestamp)",
+      "CREATE INDEX IF NOT EXISTS idx_rd_live_ts ON requestDetails(liveKey, timestamp)",
     ],
   },
 };
