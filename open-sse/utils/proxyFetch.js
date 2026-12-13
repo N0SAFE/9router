@@ -497,7 +497,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       if (headroomTarget.originalPath) headers["x-headroom-original-path"] = headroomTarget.originalPath;
       dbg("HEADROOM", `pipeline → ${headroomTarget.url} upstream=${headroomTarget.upstreamBaseUrl}`);
       try {
-        const response = await originalFetch(headroomTarget.url, { ...options, headers });
+        const response = await rawFetch(headroomTarget.url, { ...options, headers });
         // Headroom reports its per-request compression in response headers;
         // forward them so the dashboard can show real savings.
         try {
@@ -517,7 +517,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       } catch (error) {
         if (!isHeadroomConnectError(error)) throw error;
         dbg("HEADROOM", `pipeline unreachable (${error.cause?.code || error.message}); falling back direct`);
-        return originalFetch(url, options);
+        return rawFetch(url, options);
       }
     }
   }
