@@ -1,0 +1,189 @@
+# syntax=docker/dockerfile:1.7
+#
+# Self-hosted 9Router image — built by docker-compose.yml.
+#
+# Differences from ./Dockerfile (the published multi-arch image):
+#   * Debian (bookworm-slim) instead of Alpine: headroom-ai and its
+#     dependencies (torch, tree-sitter, ast-grep) only ship manylinux wheels.
+#   * The managed Headroom proxy is baked into this image, in its own venv at
+#     /opt/headroom, so token saving runs entirely inside the container and
+#     never touches the host's Python installation.
+#   * Same Next.js build steps and same runtime layout (DATA_DIR=/app/data) as
+#     the published image, so both are drop-in compatible.
+#
+# Build args:
+#   NPM_REGISTRY     override the npm registry for restricted networks
+#   APP_VERSION      OCI version label
+#   HEADROOM_EXTRAS  `proxy,code,ml` (default: full compression pipeline) or
+#                    `proxy,code` to skip the multi-hundred-MB torch stack.
+#   TORCH_INDEX_URL  CPU torch wheel index used when `ml` is enabled.
+ARG NODE_IMAGE=node:22.23.4-bookworm-slim
+ARG NPM_REGISTRY=https://registry.npmjs.org/
+ARG APP_VERSION=unknown
+ARG HEADROOM_EXTRAS=proxy,code,ml
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+
+FROM ${NODE_IMAGE} AS base
+WORKDIR /app
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates gosu \
+  && rm -rf /var/lib/apt/lists/*
+
+FROM base AS builder
+ARG NPM_REGISTRY
+
+# python3/make/g++ are needed by native addons (better-sqlite3, sharp).
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 make g++ \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY package.json ./
+RUN --mount=type=cache,target=/root/.npm \
+    npm install \
+      --registry="${NPM_REGISTRY}" \
+      --fetch-retries=5 \
+      --fetch-retry-factor=2 \
+      --fetch-retry-mintimeout=10000 \
+      --fetch-retry-maxtimeout=120000 \
+      --fetch-timeout=300000
+
+COPY . ./
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm run build
+
+# https://github.com/decolua/9router/issues/5245
+# wreq-js and playwright-core are lazy runtime dependencies (loaded by
+# lazyRuntime.js via createRequire). Next standalone tracing does not include
+# them, so OpenCode Free fails with HTTP 502 ("resolve is undefined").
+# Install them (with their native bindings/transitive deps) in an isolated dir
+# so the runner stage can copy them into /app/node_modules.
+RUN --mount=type=cache,target=/root/.npm \
+    mkdir -p /opt/lazy-runtime && cd /opt/lazy-runtime && \
+    npm init -y >/dev/null && \
+    npm install --no-save \
+      --registry="${NPM_REGISTRY}" \
+      --fetch-retries=5 \
+      --fetch-retry-factor=2 \
+      --fetch-retry-mintimeout=10000 \
+      --fetch-retry-maxtimeout=120000 \
+      --fetch-timeout=300000 \
+      wreq-js playwright-core
+
+FROM base AS runner
+ARG APP_VERSION
+ARG HEADROOM_EXTRAS
+ARG TORCH_INDEX_URL
+
+LABEL org.opencontainers.image.title="9router" \
+      org.opencontainers.image.version="${APP_VERSION}"
+
+ENV NODE_ENV=production \
+    PORT=20128 \
+    HOSTNAME=0.0.0.0 \
+    NEXT_TELEMETRY_DISABLED=1 \
+    DATA_DIR=/app/data
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 python3-venv ffmpeg \
+  && rm -rf /var/lib/apt/lists/*
+
+# Headroom lives in a dedicated venv (never the system Python). The dashboard
+# discovers it with `which headroom`, probes the interpreter sitting next to
+# that binary, and can install/remove the `code`/`ml` extras from the UI — the
+# venv is chowned to `node` so those installs work without root.
+# `ml` pulls Kompress (transformers), whose torch wheel comes from the CPU
+# index: a routing container has no GPU and must not ship ~3 GB of CUDA libs.
+RUN python3 -m venv /opt/headroom \
+  && /opt/headroom/bin/pip install --no-cache-dir --upgrade pip \
+  && case ",${HEADROOM_EXTRAS}," in \
+       *,ml,*) /opt/headroom/bin/pip install --no-cache-dir \
+                 --index-url "${TORCH_INDEX_URL}" torch ;; \
+     esac \
+  && /opt/headroom/bin/pip install --no-cache-dir "headroom-ai[${HEADROOM_EXTRAS}]" \
+  && chown -R node:node /opt/headroom
+
+ENV PATH="/opt/headroom/bin:${PATH}"
+
+# A rejected x-headroom-base-url is silently rerouted to Headroom's default
+# OpenAI target, so a DNS miss in its SSRF guard sends our provider key and the
+# prompt to api.openai.com. Ship the patcher and apply it, so the override is
+# authoritative while literal internal addresses stay refused; see its header.
+# 9Router re-runs it before every headroom start (src/lib/headroom/process.js),
+# which also covers a headroom upgrade from the dashboard.
+COPY --from=builder /app/scripts/patch-headroom-ssrf-guard.py ./scripts/patch-headroom-ssrf-guard.py
+RUN /opt/headroom/bin/python ./scripts/patch-headroom-ssrf-guard.py
+
+# --- Upgrade agent tooling ----------------------------------------------------
+# The dashboard's "Upgrade agent" button runs `opencode run` against the fork
+# checkout mounted at /workspace/9router, so the container carries the same CLI
+# as the host, plus git/ripgrep for the agent and the Docker CLI + compose
+# plugin so it can rebuild and restart this stack through the mounted socket.
+ARG OPENCODE_VERSION=2.0.12
+ARG DOCKER_CLI_VERSION=29.0.0
+ARG DOCKER_COMPOSE_VERSION=5.5.1
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git ripgrep procps curl ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  # The v1 installer cannot fetch v2 builds; use the pinned standalone tarball.
+  && mkdir -p /tmp/oc \
+  && curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+       "https://opencode.ai/files/bin/${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" -o /tmp/oc.tgz \
+  && tar -xzf /tmp/oc.tgz -C /tmp/oc \
+  && install -m 0755 "$(find /tmp/oc -maxdepth 3 -type f -name opencode | head -1)" /usr/local/bin/opencode \
+  && rm -rf /tmp/oc /tmp/oc.tgz /root/.opencode \
+  && curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+       "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_CLI_VERSION}.tgz" -o /tmp/docker.tgz \
+  # Some build networks deliver a plain tar (transparent decompression): accept both.
+  && (tar -xzf /tmp/docker.tgz -C /tmp || tar -xf /tmp/docker.tgz -C /tmp) \
+  && install -m 0755 /tmp/docker/docker /usr/local/bin/docker \
+  && mkdir -p /usr/local/lib/docker/cli-plugins \
+  && curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+       "https://github.com/docker/compose/releases/download/v${DOCKER_COMPOSE_VERSION}/docker-compose-linux-x86_64" \
+       -o /usr/local/lib/docker/cli-plugins/docker-compose \
+  && chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose \
+  && rm -rf /tmp/docker /tmp/docker.tgz
+
+COPY --from=builder /app/public ./public
+COPY --from=builder /app/.next/static ./.next/static
+COPY --from=builder /app/.next/standalone ./
+COPY --from=builder /app/custom-server.js ./custom-server.js
+COPY --from=builder /app/open-sse ./open-sse
+# Next file tracing can omit sibling files; MITM runs server.js as a separate process.
+COPY --from=builder /app/src/mitm ./src/mitm
+# Standalone node_modules may omit deps only required by the MITM child process.
+COPY --from=builder /app/node_modules/node-forge ./node_modules/node-forge
+# Ensure `next` is available at runtime in case tracing did not include it.
+COPY --from=builder /app/node_modules/next ./node_modules/next
+# sql.js loads dist/sql-wasm.wasm by path at runtime; tracing only follows JS imports,
+# so the last-resort DB driver would abort with ENOENT on the missing binary.
+COPY --from=builder /app/node_modules/sql.js ./node_modules/sql.js
+# node-machine-id is createRequire-loaded at runtime; tracing omits it.
+COPY --from=builder /app/node_modules/node-machine-id ./node_modules/node-machine-id
+# wreq-js + playwright-core (and deps) are lazy-loaded at runtime and omitted by
+# tracing. See https://github.com/decolua/9router/issues/5245
+COPY --from=builder /opt/lazy-runtime/node_modules/. ./node_modules/
+# Native SQLite driver preferred by src/lib/db/driver.js when present; without it
+# the app silently downgrades to node:sqlite/sql.js.
+COPY --from=builder /app/node_modules/better-sqlite3 ./node_modules/better-sqlite3
+COPY --from=builder /app/node_modules/bindings ./node_modules/bindings
+COPY --from=builder /app/node_modules/file-uri-to-path ./node_modules/file-uri-to-path
+
+RUN mkdir -p /app/data && chown -R node:node /app && \
+  mkdir -p /app/data-home && chown node:node /app/data-home && \
+  ln -sf /app/data-home /root/.9router 2>/dev/null || true
+
+# Data volume is owned by the unprivileged `node` user; the entrypoint re-asserts
+# ownership because a bind mount / fresh volume arrives owned by root. The git
+# exception lets the upgrade agent use the host-mounted checkout. Drop privileges
+# with `setpriv --keep-groups`, not gosu: gosu resets supplementary groups, which
+# discards the socket GID compose `group_add` grants the container and leaves the
+# upgrade agent unable to reach the Docker socket.
+RUN printf '#!/bin/sh\nset -e\nmkdir -p /app/data /app/data-home\nchown -R node:node /app/data /app/data-home 2>/dev/null || true\ngit config --system --add safe.directory "*" 2>/dev/null || true\nexec setpriv --reuid=node --regid=node --keep-groups "$@"\n' > /entrypoint.sh \
+  && chmod +x /entrypoint.sh
+
+EXPOSE 20128
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["node", "custom-server.js"]
