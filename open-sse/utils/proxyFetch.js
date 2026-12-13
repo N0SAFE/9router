@@ -10,6 +10,7 @@ import {
 } from "../config/runtimeConfig.js";
 import { dbg } from "./debugLog.js";
 import { ensureClaudeCliVersion, applyClaudeCliVersion } from "./claudeCliVersion.js";
+import { buildHeadroomTarget, getHeadroomPipelineContext, headersToObject, isHeadroomConnectError } from "../services/headroomPipeline.js";
 
 const CLAUDE_UA_PROBE = /claude-cli\/\d/;
 function hasClaudeCliHeader(headers) {
@@ -489,6 +490,44 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     options = { ...options, headers: applyClaudeCliVersion(options.headers) };
   }
   const targetUrl = typeof url === "string" ? url : url.toString();
+
+  // Headroom full-pipeline mode: route matching inference calls through the
+  // local Headroom proxy, which compresses and forwards to the provider. Scoped
+  // by AsyncLocalStorage to executor.execute(); everything else goes direct.
+  // Connection failures fail open to the original upstream.
+  const headroom = getHeadroomPipelineContext();
+  if (headroom) {
+    const headroomTarget = buildHeadroomTarget(targetUrl, headroom.url);
+    if (headroomTarget) {
+      const headers = headersToObject(options.headers);
+      headers["x-headroom-base-url"] = headroomTarget.upstreamBaseUrl;
+      if (headroomTarget.originalPath) headers["x-headroom-original-path"] = headroomTarget.originalPath;
+      dbg("HEADROOM", `pipeline → ${headroomTarget.url} upstream=${headroomTarget.upstreamBaseUrl}`);
+      try {
+        const response = await rawFetch(headroomTarget.url, { ...options, headers });
+        // Headroom reports its per-request compression in response headers;
+        // forward them so the dashboard can show real savings.
+        try {
+          const stats = {
+            tokensBefore: Number(response.headers.get("x-headroom-tokens-before")),
+            tokensAfter: Number(response.headers.get("x-headroom-tokens-after")),
+            tokensSaved: Number(response.headers.get("x-headroom-tokens-saved")),
+            model: response.headers.get("x-headroom-model") || null,
+          };
+          if (Number.isFinite(stats.tokensBefore) || Number.isFinite(stats.tokensSaved)) {
+            headroom.onStats?.(stats);
+          }
+        } catch {
+          // stats are best effort
+        }
+        return response;
+      } catch (error) {
+        if (!isHeadroomConnectError(error)) throw error;
+        dbg("HEADROOM", `pipeline unreachable (${error.cause?.code || error.message}); falling back direct`);
+        return rawFetch(url, options);
+      }
+    }
+  }
 
   // Vercel relay: forward request via relay headers
   const vercelRelayUrl = normalizeString(proxyOptions?.vercelRelayUrl);
