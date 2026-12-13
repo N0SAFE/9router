@@ -22,8 +22,11 @@ import KeyAccessControls from "./components/KeyAccessControls";
 import KeyLimitFields, { limitFormFromKey, limitFormError, limitPayloadFromForm } from "./components/KeyLimitFields";
 import { KeyLimitBadge, KeyLimitMeter } from "./components/KeyLimitStatus";
 import { API_KEY_NAME_MAX_LENGTH, API_KEY_NOTE_MAX_LENGTH } from "@/shared/constants/apiKeys.js";
+import KeyAccessDrawer from "./components/KeyAccessDrawer";
+import { describePolicyState } from "@/lib/keys/policy.js";
 export default function APIPageClient({ machineId }) {
   const [keys, setKeys] = useState([]);
+  const [accessKey, setAccessKey] = useState(null);
   const [loading, setLoading] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
@@ -1128,8 +1131,20 @@ export default function APIPageClient({ machineId }) {
                   {key.note && (
                     <p className="mt-1.5 truncate text-xs text-text-muted" title={key.note}>{key.note}</p>
                   )}
+                  {(() => {
+                    const state = describePolicyState(key.policies);
+                    return (
+                      <p className="mt-1 flex items-center gap-1.5 text-xs text-text-muted">
+                        <span className="material-symbols-outlined text-[13px]">shield</span>
+                        Access: <span className="font-medium text-text-main">{state.label}</span>
+                      </p>
+                    );
+                  })()}
+                  {key.isActive === false && (
+                    <p className="text-xs text-orange-500 mt-1">Paused</p>
+                  )}
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-2 shrink-0 pt-0.5">
                   <button
                     type="button"
                     aria-label={`Edit API key ${key.name}`}
@@ -1139,6 +1154,9 @@ export default function APIPageClient({ machineId }) {
                   >
                     <span className="material-symbols-outlined text-[18px]">edit</span>
                   </button>
+                  <Button size="sm" variant="outline" icon="shield" onClick={() => setAccessKey(key)}>
+                    Access
+                  </Button>
                   <Toggle
                     size="sm"
                     checked={key.isActive ?? true}
@@ -1452,6 +1470,18 @@ export default function APIPageClient({ machineId }) {
         title={confirmState?.title || "Confirm"}
         message={confirmState?.message}
         variant="danger"
+      />
+
+      {/* Per-key access policy editor */}
+      <KeyAccessDrawer
+        keyRow={accessKey}
+        isOpen={Boolean(accessKey)}
+        onClose={() => setAccessKey(null)}
+        onSaved={(updated) => {
+          if (!updated?.id) return;
+          setKeys((prev) => prev.map((entry) => (entry.id === updated.id ? { ...entry, ...updated } : entry)));
+          setAccessKey((current) => (current?.id === updated.id ? { ...current, ...updated } : current));
+        }}
       />
     </div>
   );
