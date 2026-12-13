@@ -21,10 +21,6 @@ const PROVIDER_ORDER = [
   ...Object.keys(APIKEY_PROVIDERS),
 ];
 
-// Providers with per-account live catalogs live in selectableModels so the Combo
-// picker, the CLI-tool cards and /api/providers/[id]/models cannot drift apart
-// (commandcode models were unreachable from the cards for exactly that reason).
-
 // Fetch a provider's account-scoped catalog for every active connection and merge
 // the results. Entries collapse by model id on purpose: two connections of the
 // same provider produce the same picker value (`alias/id`), so keeping the first
@@ -67,6 +63,60 @@ function useLiveProviderModels(isOpen, connectionIds, label) {
   }, [isOpen, idsKey, label]);
 
   return models;
+}
+
+// Fetch live catalogs for every provider with a modelsFetcher (one request per
+// active connection) and group the merged lists by provider id. Failures are
+// ignored so the static registry fallback still renders.
+function useLiveCatalogModels(isOpen, connectionIds) {
+  const [modelsByProvider, setModelsByProvider] = useState({});
+  const idsKey = (connectionIds ?? []).join("|");
+
+  useEffect(() => {
+    const ids = idsKey ? idsKey.split("|") : [];
+    if (!isOpen || ids.length === 0) {
+      // Keep the previous map: the selector is closed or has no live sources.
+      return undefined;
+    }
+
+    let cancelled = false;
+    Promise.all(ids.map(async (connectionId) => {
+      try {
+        const response = await fetch(`/api/providers/${connectionId}/models`, { cache: "no-store" });
+        if (!response.ok) return null;
+        const data = await response.json();
+        return {
+          provider: data.provider,
+          models: Array.isArray(data.models) ? data.models : [],
+        };
+      } catch {
+        return null;
+      }
+    }))
+      .then((results) => {
+        if (cancelled) return;
+        const grouped = {};
+        for (const result of results) {
+          if (!result?.provider || result.models.length === 0) continue;
+          const list = grouped[result.provider] || (grouped[result.provider] = []);
+          const seen = new Set(list.map((model) => model.id));
+          for (const model of result.models) {
+            if (!model?.id || seen.has(model.id)) continue;
+            seen.add(model.id);
+            list.push(model);
+          }
+        }
+        setModelsByProvider(grouped);
+      })
+      .catch((error) => {
+        console.warn("Unable to load live provider catalogs for selector:", error);
+        if (!cancelled) setModelsByProvider({});
+      });
+
+    return () => { cancelled = true; };
+  }, [isOpen, idsKey]);
+
+  return modelsByProvider;
 }
 
 export default function ModelSelectModal({
@@ -158,6 +208,16 @@ export default function ModelSelectModal({
   const claudeModels = useLiveProviderModels(isOpen, claudeConnectionIds, "Claude");
   const commandcodeModels = useLiveProviderModels(isOpen, commandcodeConnectionIds, "CommandCode");
 
+
+  // Registry providers with a modelsFetcher (Ollama, OpenRouter, OpenCode Go,
+  // Perplexity, …) fetch their catalog live per active connection.
+  const liveConnectionIds = useMemo(
+    () => activeProviders
+      .filter((provider) => LIVE_CATALOG_PROVIDERS.includes(provider.provider))
+      .map((provider) => provider.id),
+    [activeProviders]
+  );
+  const liveModelsByProvider = useLiveCatalogModels(isOpen, liveConnectionIds);
 
   const fetchCombos = async () => {
     try {
@@ -406,7 +466,8 @@ export default function ModelSelectModal({
           hasModels: mergedModels.length > 0,
         };
       } else {
-        const liveModels = liveModelsByProvider[providerId] || [];
+        const liveModels = liveModelsByProvider[providerId]
+          ?? (providerId === "cursor" ? cursorModels : providerId === "cline" ? clineModels : providerId === "clinepass" ? clinepassModels : providerId === "zed" ? zedModels : []);
         const hardcodedModels = liveModels.length > 0
           ? liveModels
           : getModelsByProviderId(providerId);
@@ -469,7 +530,7 @@ export default function ModelSelectModal({
     });
 
     return groups;
-  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels]);
+  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, cursorModels, clineModels, clinepassModels, zedModels, claudeModels, commandcodeModels, liveModelsByProvider]);
 
   // Parse search query into structured query (regex, positive tokens, negative tokens)
   const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);

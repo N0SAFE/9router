@@ -14,7 +14,7 @@ export default {
       apiKeyUrl: "https://ollama.com/settings/keys",
     },
   },
-  category: "freeTier",
+  category: "apikey",
   authType: "apikey",
   authModes: ["apikey"],
   transport: {
@@ -26,7 +26,6 @@ export default {
     { id: "gpt-oss:120b", name: "GPT OSS 120B" },
     { id: "kimi-k2.5", name: "Kimi K2.5" },
     { id: "glm-5", name: "GLM 5" },
-    { id: "minimax-m2.5", name: "MiniMax M2.5" },
     { id: "glm-4.7-flash", name: "GLM 4.7 Flash" },
     { id: "qwen3.5", name: "Qwen3.5" },
     { id: "minimax-m3", name: "MiniMax M3" },
@@ -35,6 +34,9 @@ export default {
     { id: "clef-flash", name: "Clef Flash", kind: "systemone" },
     { id: "clef:cloud", name: "Clef (Cloud)", kind: "systemone" },
   ],
+  // Live account model list. The static list above is only an offline fallback:
+  // /api/tags is account-scoped and already excludes retired models.
+  modelsFetcher: { url: "https://ollama.com/api/tags", type: "ollama-tags", auth: "bearer" },
   serviceKinds: ["llm", "webFetch", "systemone"],
   systemoneConfig: {
     baseUrl: "https://ollama.com/v1/systemone",

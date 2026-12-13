@@ -40,7 +40,14 @@ export const NO_AUTH_PROVIDER_IDS = Object.keys(AI_PROVIDERS)
 // Providers with per-account live catalogs via /api/providers/[id]/models.
 // Single source of truth: ModelSelectModal and the CLI-tool cards import this, so a
 // provider supported by that route cannot be missing from just one picker.
-export const LIVE_CATALOG_PROVIDERS = ["cursor", "cline", "clinepass", "zed", "claude", "commandcode"];
+export const LIVE_CATALOG_PROVIDERS = [
+  ...new Set([
+    "cursor", "cline", "clinepass", "zed", "claude", "commandcode",
+    ...Object.values(AI_PROVIDERS)
+      .filter((provider) => provider?.modelsFetcher)
+      .map((provider) => provider.id),
+  ]),
+];
 
 /**
  * Capabilities carried by a live catalog row, when the provider reports any.
@@ -74,9 +81,11 @@ export const TYPED_KINDS = new Set(["image", "tts", "stt", "embedding", "imageTo
 
 export function buildStandardProviderModels({ alias, hardcodedModels, customModels, modelAliases, kindFilter }) {
   const typed = TYPED_KINDS.has(kindFilter);
+  // In the LLM picker a same-id typed catalog entry must not shadow a custom
+  // registration (nor be emitted itself), so reduce the catalog first.
   const catalog = typed
     ? hardcodedModels.filter((m) => getModelKind(m) === kindFilter)
-    : hardcodedModels;
+    : hardcodedModels.filter((m) => !getModelKind(m) || getModelKind(m) === "llm");
   const catalogIds = new Set(catalog.map((m) => m.id));
   // Aliases carry no kind. In the chat picker, providers with a catalog only
   // expose aliases whose name is the model ID (the old Add Model pattern).
@@ -216,51 +225,28 @@ export function buildModelGroups({
     }
 
     if (providerInfo.passthroughModels) {
-      const aliasModels = Object.entries(modelAliasesSafe)
-        .filter(([, fullModel]) => fullModel.startsWith(`${alias}/`))
-        .map(([aliasName, fullModel]) => ({
-          id: fullModel.replace(`${alias}/`, ""),
-          name: aliasName,
-          value: fullModel,
-        }));
-      const customRegisteredModels = customModelsSafe
-        .filter((m) => m.providerAlias === alias)
-        .map((m) => ({
-          id: m.id,
-          name: m.name || m.id,
-          value: `${alias}/${m.id}`,
-          kind: getModelKind(m),
-          isCustom: true,
-        }));
-
-      // For typed kinds, only include hardcoded typed models (aliases are typically LLM-only and lack type info)
-      let combined = aliasModels;
-      if (kindFilter && TYPED_KINDS.has(kindFilter)) {
-        const registeredTyped = customRegisteredModels.filter((m) => getModelKind(m) === kindFilter);
-        combined = [
-          ...registeredTyped,
-          ...getModelsByProviderId(providerId)
-          .filter((m) => getModelKind(m) === kindFilter)
-          .map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m) }))
-          .filter((m) => !registeredTyped.some((registered) => registered.value === m.value)),
-        ];
-        // Fallback: provider-as-model when no hardcoded models match (tts/image/webFetch only)
-        if (combined.length === 0 && ALLOW_PROVIDER_FALLBACK_KINDS.has(kindFilter)) {
-          const supports = (providerInfo.serviceKinds || ["llm"]).includes(kindFilter);
-          if (supports) combined = [{ id: providerId, name: providerInfo.name, value: alias }];
+      const liveProviderModels = asArray(live[providerId]);
+      const hardcodedModels = liveProviderModels.length > 0
+        ? liveProviderModels
+        : getModelsByProviderId(providerId);
+      let combined = buildStandardProviderModels({
+        alias, hardcodedModels, customModels: customModelsSafe, modelAliases: modelAliasesSafe, kindFilter,
+      });
+      // Passthrough providers accept any id, so a user alias is selectable even
+      // when its name differs from the model id (the chat picker's stricter
+      // aliasing rule does not apply here).
+      if (!(kindFilter && TYPED_KINDS.has(kindFilter))) {
+        const seen = new Set(combined.map((m) => m.value));
+        for (const [name, fullModel] of Object.entries(modelAliasesSafe)) {
+          if (!fullModel.startsWith(`${alias}/`) || seen.has(fullModel)) continue;
+          seen.add(fullModel);
+          combined.push({ id: fullModel.slice(alias.length + 1), name, value: fullModel, isCustom: true });
         }
-      } else {
-        // LLM/null kind: merge hardcoded models (e.g. mimo-free → mimo-auto) with user-added models.
-        // A passthrough provider can still have a live per-account catalog (commandcode), which
-        // replaces the static list the same way it does for the non-passthrough branch below.
-        const liveProviderModels = asArray(live[providerId]);
-        const registeredLlms = customRegisteredModels.filter((m) => !getModelKind(m) || getModelKind(m) === "llm");
-        const seen = new Set([...aliasModels, ...registeredLlms].map((m) => m.value));
-        const hardcoded = (liveProviderModels.length > 0 ? liveProviderModels : getModelsByProviderId(providerId))
-          .filter((m) => !getModelKind(m) || getModelKind(m) === "llm")
-          .map((m) => ({ id: m.id, name: m.name, value: `${alias}/${m.id}`, kind: getModelKind(m), caps: liveModelCaps(m) }))
-          .filter((m) => !seen.has(m.value));
-        combined = [...registeredLlms, ...aliasModels.filter((m) => !registeredLlms.some((registered) => registered.value === m.value)), ...hardcoded];
+      }
+      // Fallback: provider-as-model when no hardcoded models match (tts/image/webFetch only)
+      if (combined.length === 0 && kindFilter && ALLOW_PROVIDER_FALLBACK_KINDS.has(kindFilter)) {
+        const supports = (providerInfo.serviceKinds || ["llm"]).includes(kindFilter);
+        if (supports) combined = [{ id: providerId, name: providerInfo.name, value: alias }];
       }
 
       if (combined.length > 0) {

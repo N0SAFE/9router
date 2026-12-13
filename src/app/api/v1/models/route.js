@@ -25,6 +25,9 @@ import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
+import { getModelParameters } from "open-sse/providers/modelParameters.js";
+import { withNoAuthProviders, fetchNoAuthModels } from "@/lib/providers/noAuthProviders";
+import { fetchConnectionModels } from "@/lib/providers/liveModels";
 
 // Qoder shares one live resolver across intl (qoder) and CN (qoder-cn); the
 // credentials carry the provider id so qoderModels picks the right region's
@@ -373,9 +376,16 @@ export async function buildModelsList(kindFilter, options = {}) {
   // cross-instance recursive loops.
   const skipDynamicFetch = options.skipDynamicFetch === true;
   let connections = [];
+  // Real (stored) connections decide the static-vs-live branch below; the
+  // synthetic no-auth entries must not turn "no connections" into a live catalog.
+  let hasRealConnections = false;
   try {
     connections = await getProviderConnections();
     connections = connections.filter(c => c.isActive !== false);
+    hasRealConnections = connections.length > 0;
+    // No-auth (free) providers have no connection row but are routable, so add
+    // a synthetic credential-free entry or their models never reach catalogs.
+    connections = withNoAuthProviders(connections);
   } catch (e) {
     console.log("Could not fetch providers, returning all models");
   }
@@ -427,6 +437,28 @@ export async function buildModelsList(kindFilter, options = {}) {
     }
   }
 
+  // A provider can have several active connections (account pool). When every
+  // account restricts its model list, expose the union so the public catalog
+  // shows all routable models once — never per-account ids. Mixed (some
+  // unrestricted) or no restriction keeps the registry list, as before.
+  const pooledEnabledModelsByProvider = new Map();
+  const providersWithUnrestrictedAccount = new Set();
+  for (const conn of connections) {
+    const enabled = conn?.providerSpecificData?.enabledModels;
+    if (Array.isArray(enabled) && enabled.length > 0) {
+      let set = pooledEnabledModelsByProvider.get(conn.provider);
+      if (!set) {
+        set = new Set();
+        pooledEnabledModelsByProvider.set(conn.provider, set);
+      }
+      for (const id of enabled) {
+        if (typeof id === "string" && id.trim()) set.add(id.trim());
+      }
+    } else {
+      providersWithUnrestrictedAccount.add(conn.provider);
+    }
+  }
+
   const models = [];
   const combosByName = new Map(
     combos.filter((c) => typeof c?.name === "string").map((c) => [c.name, c]),
@@ -459,8 +491,8 @@ export async function buildModelsList(kindFilter, options = {}) {
     models.push(entry);
   }
 
-  if (connections.length === 0) {
-    // DB unavailable -> return static models, filtered by per-model kind
+  if (!hasRealConnections) {
+    // No stored connections -> return static models, filtered by per-model kind
     for (const [alias, providerModels] of Object.entries(PROVIDER_MODELS)) {
       const providerId = ALIAS_TO_PROVIDER_ID[alias] || alias;
       if (!providerMatchesKinds(providerId, kindFilter)) continue;
@@ -503,14 +535,22 @@ export async function buildModelsList(kindFilter, options = {}) {
         || staticAlias
       ).trim();
       const providerModels = PROVIDER_MODELS[staticAlias] || [];
-      let enabledModels = conn?.providerSpecificData?.enabledModels;
+      const pooledEnabledModels = pooledEnabledModelsByProvider.get(providerId);
+      const hasPooledExplicitModels =
+        !!pooledEnabledModels && !providersWithUnrestrictedAccount.has(providerId);
+      let enabledModels = hasPooledExplicitModels
+        ? [...pooledEnabledModels]
+        : conn?.providerSpecificData?.enabledModels;
       if (providerId === "azure") {
         const pooledModels = connections.filter((connection) => connection.provider === providerId)
           .flatMap((connection) => getAzureDeploymentPool(connection.providerSpecificData));
         enabledModels = [...(Array.isArray(enabledModels) ? enabledModels : []), ...pooledModels];
       }
+      // An unrestricted account keeps the registry catalog for its provider;
+      // Azure pools are additive, so any pooled deployment counts as explicit.
       const hasExplicitEnabledModels =
-        Array.isArray(enabledModels) && enabledModels.length > 0;
+        hasPooledExplicitModels
+        || (providerId === "azure" && Array.isArray(enabledModels) && enabledModels.length > 0);
       const isCompatibleProvider =
         isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId);
       const catalogProvider = isCompatibleProvider ? outputAlias : providerId;
@@ -519,8 +559,14 @@ export async function buildModelsList(kindFilter, options = {}) {
       const staticModelKindById = new Map(
         providerModels.map((m) => [m.id, modelKind(m)])
       );
+      const staticModelNameById = new Map(
+        providerModels.filter((m) => m.name).map((m) => [m.id, m.name])
+      );
       let liveModelKindById = new Map();
       let liveCapabilitiesById = new Map();
+      let liveNamesById = new Map();
+      let liveContextById = new Map();
+      let liveFreeById = new Map();
 
       let rawModelIds = hasExplicitEnabledModels
         ? Array.from(
@@ -539,11 +585,13 @@ export async function buildModelsList(kindFilter, options = {}) {
       // Config-driven live catalog override (e.g. Kiro returns dynamic
       // -thinking/-agentic variants per account). On failure, fall back to
       // whatever rawModelIds already holds.
+      let liveResolverApplied = false;
       const liveResolver = LIVE_MODEL_RESOLVERS[providerId];
       if (liveResolver && !hasExplicitEnabledModels) {
         try {
           const live = await liveResolver(conn);
           if (live?.models?.length) {
+            liveResolverApplied = true;
             rawModelIds = live.models.map((m) => m.id);
             liveModelKindById = new Map(
               live.models
@@ -555,6 +603,54 @@ export async function buildModelsList(kindFilter, options = {}) {
                 .filter((m) => m?.id && m.capabilities)
                 .map((m) => [m.id, m.capabilities])
             );
+          }
+        } catch (err) {
+          console.log(`Live model fetch failed for ${providerId}: ${err?.message || err}`);
+        }
+      }
+
+      // Provider-declared live model list (auth-aware `modelsFetcher`, e.g.
+      // Ollama's account-scoped /api/tags or OpenRouter's /models). Prefer it
+      // over the static registry list for LLM entries; typed static models
+      // (embedding/tts/image/video) are merged back so media catalogs keep
+      // working. The static list remains the fallback when the fetch fails.
+      if (
+        !liveResolverApplied &&
+        !hasExplicitEnabledModels &&
+        !skipDynamicFetch &&
+        kindFilter.includes(LLM_KIND)
+      ) {
+        try {
+          const live = await fetchConnectionModels(providerId, conn);
+          if (live.length > 0) {
+            const nonLlmStaticIds = providerModels
+              .filter((model) => modelKind(model) !== LLM_KIND)
+              .map((model) => model.id);
+            rawModelIds = [...live.map((m) => m.id), ...nonLlmStaticIds];
+            liveModelKindById = new Map(live.filter((m) => m?.id).map((m) => [m.id, LLM_KIND]));
+            liveNamesById = new Map(
+              live.filter((m) => m?.id).map((m) => [m.id, m.name || m.id])
+            );
+            liveContextById = new Map(
+              live
+                .filter((m) => m?.id && Number.isFinite(m.contextLength))
+                .map((m) => [m.id, m.contextLength])
+            );
+            liveFreeById = new Map(
+              live.filter((m) => m?.id).map((m) => [m.id, m.free === true])
+            );
+            // Capability metadata returned by the provider's own listing wins
+            // over local tables: the model list is the source of truth.
+            const liveCaps = live.filter((m) => m?.id && m.capabilities);
+            if (liveCaps.length > 0) {
+              liveCapabilitiesById = new Map(liveCapabilitiesById);
+              for (const model of liveCaps) {
+                liveCapabilitiesById.set(model.id, {
+                  ...(liveCapabilitiesById.get(model.id) || {}),
+                  ...model.capabilities,
+                });
+              }
+            }
           }
         } catch (err) {
           console.log(`Live model fetch failed for ${providerId}: ${err?.message || err}`);
@@ -629,19 +725,28 @@ export async function buildModelsList(kindFilter, options = {}) {
         if (!kindFilter.includes(kind) && !allowAsLlm) continue;
         if (isDisabled(outputAlias, modelId) || isDisabled(staticAlias, modelId) || isDisabled(providerId, modelId)) continue;
 
+        const modelName = liveNamesById.get(modelId) || staticModelNameById.get(modelId);
         const model = {
           id: `${outputAlias}/${modelId}`,
           object: "model",
           owned_by: outputAlias,
+          ...(modelName ? { name: modelName } : {}),
+          ...(liveFreeById.get(modelId) === true ? { free: true } : {}),
         };
         // Live-catalog resolvers (kiro/qoder/github/clinepass) mostly only return
         // { id, name } — no per-model capability data. Fall back to the same
         // pattern-matched capabilities the dashboard uses (useModelCaps.js) so
         // dynamically-discovered LLM models still surface vision/reasoning/search/tools.
-        const liveCaps = liveCapabilitiesById.get(modelId);
-        const serviceCaps = capabilitiesFromServiceKind(customKind || liveKind);
-        const caps = liveCaps || serviceCaps || (kind === LLM_KIND ? getCapabilitiesForModel(providerId, modelId, catalogProvider) : null);
+        // A provider that declares capabilities in its own listing (or the
+        // registry model catalog) wins over the local tables.
+        const computedCaps = capabilitiesFromServiceKind(customKind || liveKind)
+          || (kind === LLM_KIND ? getCapabilitiesForModel(providerId, modelId, catalogProvider) : null);
+        const liveModelCaps = liveCapabilitiesById.get(modelId);
+        const caps = computedCaps
+          ? { ...computedCaps, ...(liveModelCaps || {}) }
+          : liveModelCaps || null;
         if (caps) model.capabilities = caps;
+
         // Token limits under the snake_case names the OpenAI/OpenRouter
         // convention uses. `capabilities.contextWindow` is camelCase and nested,
         // so clients matching context_length find nothing, fall back to guessing
@@ -660,6 +765,9 @@ export async function buildModelsList(kindFilter, options = {}) {
             if (!Number.isFinite(contextWindow)) contextWindow = fallback.contextWindow;
             if (!Number.isFinite(maxOutput)) maxOutput = fallback.maxOutput;
           }
+          // Live context (e.g. OpenRouter) beats guessed/static windows.
+          const liveContext = liveContextById.get(modelId);
+          if (Number.isFinite(liveContext)) contextWindow = liveContext;
           if (Number.isFinite(contextWindow)) model.context_length = contextWindow;
           if (Number.isFinite(maxOutput)) model.max_completion_tokens = maxOutput;
           // Selectable reasoning levels (the set the dashboard picker shows) so clients
@@ -667,6 +775,16 @@ export async function buildModelsList(kindFilter, options = {}) {
           // per-model table. Omitted when the model has no reasoning.
           const thinkingLevels = getThinkingLevels(providerId, modelId);
           if (Array.isArray(thinkingLevels) && thinkingLevels.length > 0) model.thinking_levels = thinkingLevels;
+          // Settings descriptor: which request parameters this model accepts
+          // (reasoning levels, temperature, output ceiling, tools, …) so clients
+          // can render/adjust them without a hardcoded table.
+          try {
+            model.parameters = getModelParameters(providerId, modelId, {
+              maxOutput: Number.isFinite(maxOutput) ? maxOutput : undefined,
+            }).parameters;
+          } catch {
+            // leave parameters off when a provider/model descriptor fails
+          }
         }
         models.push(model);
       }

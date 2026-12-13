@@ -10,10 +10,12 @@ export default {
     textIcon: "OL",
     website: "https://ollama.com",
   },
-  category: "apikey",
+  category: "free",
+  authModes: ["apikey"],
+  keyOptional: true,
   transport: {
-    baseUrl: "http://localhost:11434/api/chat",
-    format: "ollama",
+    baseUrl: "http://localhost:11434/v1/chat/completions",
+    format: "openai",
   },
   models: [
     { id: "clef", name: "Clef", kind: "systemone" },
@@ -178,4 +180,8 @@ export default {
     path: "/v1/embeddings",
     authType: "none",
   },
+  // Live installed-model list; {{baseUrl}} expands to the connection's custom
+  // host or http://localhost:11434. Static list above is the offline fallback.
+  modelsFetcher: { url: "{{baseUrl}}/api/tags", type: "ollama-tags" },
+  passthroughModels: true,
 };

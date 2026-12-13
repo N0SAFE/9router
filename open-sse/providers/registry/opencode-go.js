@@ -45,7 +45,9 @@ export default {
   ],
   // supportedFormats follow the endpoint table in https://opencode.ai/docs/go/
   models: [
-    { id: "deepseek-flash", name: "DeepSeek Flash", supportedFormats: ["openai"] },
+    // `vision: true` is declared here so the capability travels with the model
+    // list (`GET /v1/models` → bridge → VS Code) instead of clients guessing.
+    { id: "deepseek-flash", name: "DeepSeek Flash", supportedFormats: ["openai"], vision: true, contextWindow: 1000000, maxOutput: 384000 },
     { id: "glm-5.3-flash", name: "GLM 5.3 Flash (Vision)", supportedFormats: ["openai"] },
     { id: "glm-5.3", name: "GLM 5.3", supportedFormats: ["openai"] },
     { id: "glm-5.2", name: "GLM 5.2", supportedFormats: ["openai"] },
@@ -59,7 +61,7 @@ export default {
     { id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", supportedFormats: ["openai", "claude", "openai-responses"] },
     { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash", supportedFormats: ["openai", "claude", "openai-responses"] },
     { id: "deepseek-v4-flash-vision-exp", name: "DeepSeek V4 Flash Vision (Exp)", supportedFormats: ["openai", "claude", "openai-responses"] },
-    { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", supportedFormats: ["openai", "claude", "openai-responses"] },
+    { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", supportedFormats: ["openai", "claude", "openai-responses"], vision: true, contextWindow: 1000000, maxOutput: 384000 },
     { id: "longcat-2.0", name: "LongCat 2.0", supportedFormats: ["openai"] },
     { id: "mimo-v2.6-flash", name: "MiMo V2.6 Flash", supportedFormats: ["openai"] },
     { id: "mimo-v2.6-pro", name: "MiMo V2.6 Pro", supportedFormats: ["openai"] },
@@ -103,7 +105,9 @@ export default {
   },
   // Live catalogue; ids outside this curated list get their endpoint lane from the
   // family regex in providers/models/helpers.js (opencodeFamilyFormats).
-  modelsFetcher: { url: "https://opencode.ai/inference/go/v1/models", type: "opencode-go" },
+  // Fetched with the connection's own key: tracks plan changes and drops retired
+  // models (e.g. minimax-m2.5). Static registry list above is the offline fallback.
+  modelsFetcher: { url: "https://opencode.ai/inference/go/v1/models", type: "opencode-go", auth: "bearer" },
   passthroughModels: true,
   features: {
     usage: true,

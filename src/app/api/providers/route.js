@@ -50,6 +50,14 @@ async function normalizeProxyPoolId(proxyPoolId) {
 // GET /api/providers - List all connections
 export async function GET() {
   try {
+    // Local tools (Ollama, llama.cpp, vLLM) that are installed or already
+    // listening get a default connection the first time the dashboard loads.
+    try {
+      const { autoProvisionLocalConnections } = await import("@/lib/local/autoProvision");
+      await autoProvisionLocalConnections();
+    } catch {
+      // provisioning is best effort
+    }
     const connections = await getProviderConnections();
 
     // Build nodeNameMap for compatible providers (id → name)
@@ -118,7 +126,7 @@ export async function POST(request) {
     // key to paste. Without this, following such a provider's own setup notice returns 400.
     const apiKeySubstitute = AI_PROVIDERS[provider]?.apiKeyOptionalWith;
     const hasApiKeySubstitute = !!(apiKeySubstitute && body.providerSpecificData?.[apiKeySubstitute]);
-    if (!apiKey && provider !== "ollama-local" && !hasApiKeySubstitute) {
+    if (!apiKey && AI_PROVIDERS[provider]?.keyOptional !== true && provider !== "ollama-local" && !hasApiKeySubstitute) {
       return NextResponse.json({ error: `${isWebCookieProvider ? "Cookie value" : "API Key"} is required` }, { status: 400 });
     }
     const connectionName = name || displayName || AI_PROVIDERS[provider]?.name;
