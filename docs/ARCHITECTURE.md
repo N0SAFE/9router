@@ -129,6 +129,7 @@ Main flow modules:
 - Format detection/provider config: `open-sse/services/provider.js`
 - Model parse/resolve: `src/sse/services/model.js`, `open-sse/services/model.js`
 - Account fallback logic: `open-sse/services/accountFallback.js`
+- Account pool (error classification + session failure cache): `open-sse/services/accountPool.js`
 - Translation registry: `open-sse/translator/index.js`
 - Stream transformations: `open-sse/utils/stream.js`, `open-sse/utils/streamHandler.js`
 - Usage extraction/normalization: `open-sse/utils/usageTracking.js`
@@ -238,6 +239,217 @@ flowchart TD
 ```
 
 Fallback decisions are driven by `open-sse/services/accountFallback.js` using status codes and error-message heuristics.
+
+### Account pool semantics (`open-sse/services/accountPool.js`)
+
+Whenever a provider has more than one active connection, the single-model path in
+`src/sse/handlers/chat.js` treats them as one pool and feeds each selected
+credential into the normal executor. The pool layer only decides *which* account
+gets the request and *when to move on*:
+
+- `classifyPoolError(status, errorText)` reuses `accountFallback.js` rules to
+  produce one of three actions:
+  - **fallback** — 429/quota/rate-limit/auth/5xx → cooldown the account (durable
+    `modelLock_*` via `markAccountUnavailable`) and try the next one.
+  - **capability** — "model not found / not supported for this account" →
+    retire that account+model pair (long model lock) and try the next account.
+    New model ids work automatically; no per-model alias or combo is needed.
+  - **non-fallback** — malformed request / context overflow → return to the
+    client immediately; rotating accounts cannot fix it.
+- A session-scoped, in-memory failure cache records which account failed for
+  which model in the current logical conversation (keyed by the client session
+  id / assistant-text hash, shared across accounts). Follow-up requests skip a
+  cooling-down account even before the durable DB lock is written, and the cache
+  is cleared for the winning account on success.
+- Works identically for every provider and every chat request format
+  (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), because all of them
+  funnel through the same `handleSingleModelChat` loop. Combos are unaffected:
+  they still fan out over their own model list and call the single-model path.
+
+### Headroom compression modes
+
+The `headroomEnabled` + `headroomMode` settings choose how the optional
+[Headroom](https://github.com/headroomlabs-ai/headroom) integration is applied to
+chat requests (`headroomUrl` points at a local proxy):
+
+- **`compress`** (default) — `compressWithHeadroom()` in `open-sse/rtk/headroom.js`
+  POSTs the translated OpenAI-shaped messages to Headroom's `/v1/compress` and
+  writes the result back. Messages only; fail-open. Tool schemas, system prompts
+  and output shaping are out of scope for that endpoint by design.
+- **`pipeline`** — `open-sse/services/headroomPipeline.js` + the hook in
+  `open-sse/utils/proxyFetch.js` route the executor's own upstream inference calls
+  through Headroom using its per-request `x-headroom-base-url` override. AsyncLocalStorage
+  scopes the routing to `executor.execute()` so token refresh/usage calls stay direct,
+  only `/v1/{chat/completions,responses,messages}` paths are rewritten, loopback/private
+  upstreams are skipped, and connection failures fail open to the provider. This gives
+  the full Headroom pipeline (messages + tools + system + output shaping) with stock
+  Headroom — no fork. Requires the proxy; 9Router's account pool still selects the
+  credential before the Headroom hop. When using pipeline mode, keep Headroom's retries
+  disabled (`--retry-max-attempts 1`) so 429s reach the account pool immediately.
+
+## Bridge Discovery API
+
+A bridge/plugin (e.g. a VS Code chat provider) only needs a base URL and an API
+key; account selection stays server-side. To render provider/combos/pools
+pickers, these read-only, secret-free endpoints are available under `/v1`
+(same CORS/no-store behavior as `/v1/models`):
+
+- `GET /v1/providers` — providers that currently have at least one active
+  connection, plus usable no-auth free providers (e.g. OpenCode Free), each
+  with its routable models grouped underneath. `?kind=` accepts any of
+  `llm,image,tts,stt,embedding,imageToText,video,webSearch,webFetch`
+  (default `llm`). Providers with no active account and no free access never
+  appear, so a model in this list is always routable. Model entries include
+  `name` when known.
+
+### Live provider model lists
+
+Model lists are fetched from the provider whenever its registry entry declares
+a `modelsFetcher`, so the catalog tracks the account instead of a snapshot:
+
+- `modelsFetcher: { url, type, auth? }` on the registry entry; `auth` is
+  `"bearer"` or `"api-key"` and carries the selected connection's own
+  credential (never a global key). Public endpoints (OpenCode Free, OpenRouter,
+  Venice, Vercel AI Gateway, Kilo, Airforce, MiMo) omit `auth`.
+- Implemented in `src/lib/providers/liveModels.js`: 8s timeout, 10-minute
+  in-memory cache keyed per provider/connection, fail-open to the registry's
+  static `models` list (offline fallback only).
+- Applies to every catalog surface (`/v1/models`, `/v1/providers`,
+  `/v1/combos`, `/v1/bridge`) and to the dashboard's model selector through
+  `GET /api/providers/{connectionId}/models` (same fetcher, per connection).
+- OpenRouter uses `type: "openrouter-all"`: the full live catalog with chat
+  models flagged `free: true` when pricing is 0/0. The bridge splits those into
+  separate "OpenRouter" / "OpenRouter Free" picker groups; routing ids are
+  unchanged.
+- Ollama uses its account-scoped `https://ollama.com/api/tags`, which also
+  excludes models retired upstream; Perplexity uses its authenticated
+  `/v1/models`.
+- Providers without a list endpoint keep the static registry list as their
+  source of truth; adding `modelsFetcher` makes them dynamic without other
+  code changes.
+- `GET /v1/combos` — configured combos with their models; every model carries
+  `available: true|false` based on whether its provider has an active connection.
+- `GET /v1/pools` — per-provider account pool health as counts only
+  (`connections`, `ready`, `cooling`, `unavailable`, `locks`, `strategy`,
+  `last_activity`). No account ids, names or credentials are exposed.
+  `?models=1` adds `model_count` (slower: resolves live catalogs).
+- `GET /v1/bridge` — one-call manifest: `modes` metadata plus `providers`,
+  `pools` and `combos` inline, with `counts`. Intended for picker bootstrap.
+
+The payload builders live in `src/lib/bridge/discovery.js` and are pure so they
+can be unit-tested without the DB (`tests/unit/bridge-discovery.test.js`).
+
+## Local Model Management
+
+Local providers get a dedicated manager on their provider page and
+dashboard-auth endpoints under `/api/local`:
+
+- `ollama-local` — installed models (`/api/tags`), running models with VRAM
+  (`/api/ps`), latency test, delete and unload proxied through
+  `/api/local/ollama/{status,models,unload,test}`. `POST
+  /api/local/ollama/pull` streams Ollama's NDJSON pull progress so the UI can
+  render a live progress bar, and the install combobox is populated from a
+  cached scrape of ollama.com/library (`/api/local/ollama/library`, curated
+  offline fallback, per-model tags).
+- `llamacpp` (port 8080) and `vllm` (port 8000) — keyless local providers in
+  the Free group, configured through a connection (Server URL) so the same
+  provider can point at a remote instance. They expose nothing until a
+  connection exists and the server answers; `{{baseUrl}}/v1/models` is then
+  fetched live. `/api/local/server/status` reports health, the served model and
+  llama.cpp's context size; the provider page shows a connection selector,
+  per-connection models and (local hosts only) process start/stop + logs.
+- Ollama Cloud lives under API Key (it needs a key); Ollama Local is keyless
+  (Free). Both are connection-based; `keyOptional` providers validate without a
+  credential by probing their models endpoint.
+- `modelsFetcher` URLs understand `{{baseUrl}}`, expanded from the
+  connection's `providerSpecificData.baseUrl` or the provider's default
+  transport origin (localhost:11434 / 8080 / 8000).
+- `/api/local/*` is dashboard-auth protected; remote callers are subject to
+  the same SSRF guard as provider-node validation.
+- `src/lib/local/processManager.js` starts/stops local inference processes
+  (`llama-server -hf …`, `vllm serve …`, `ollama serve`) detached, records pid
+  state and logs to `~/.9router/local/<provider>.*`, validates every argument
+  (shell-safe tokens) and parses vLLM's Prometheus `/metrics` for the UI.
+  State detection checks the managed pid first, then scans the system process
+  table (`parseProcessList`) for an existing `ollama serve` / `llama-server` /
+  `vllm serve`, and finally falls back to "external" when the endpoint answers
+  but no local process matches (containers, remote hosts). The panel offers
+  Stop only for processes this app started.
+
+## Dashboard Chat Panel
+
+`/dashboard/basic-chat` (Chat in the sidebar) is a routing-aware chat UI:
+
+- Model/combo picker fed by `GET /api/chat/models` — the same live catalog the
+  API serves (providers, free providers, combos).
+- `POST /api/chat/completions` proxies the body to the internal chat handler
+  with a local API key, streams the response unchanged, and appends a final
+  `event: 9router.routing` block. The trace is looked up by the request body's
+  `metadata.clientRequestId` (newest-rows scan), so timing races are avoided.
+- Each answer renders a routing card (provider, account, combo order, fallback
+  attempts with statuses/actions, TTFT, total latency, tokens) plus a Run
+  Details panel with the raw trace.
+
+## Remote Agent Host
+
+`/dashboard/remote` turns the 9Router machine into a VS Code remote agent host:
+
+- `src/lib/remote/agentHost.js` drives the VS Code CLI: `code agent host
+  --tunnel --name <host>` starts a standalone Agent Host (AHP over WebSocket)
+  exposed through a dev tunnel, logged to `~/.9router/remote/agent-host.log`.
+  `code agent endpoints` (with connection tokens) and `code agent ps` feed the
+  dashboard's endpoint/session lists; workspaces are cloned into
+  `~/.9router/remote/workspaces` with strict URL/branch validation.
+- Clients connect from the desktop Agents window (New session → Remote →
+  Tunnels) or `insiders.vscode.dev/agents`; sessions run next to the workspace
+  on this machine and survive client disconnects.
+- Harnesses (Claude Code / Codex / opencode) read their own model config on the
+  host — point them at `http://127.0.0.1:20128` with the CLI Tools page so
+  remote sessions consume 9Router providers/comboes/pools.
+- API: `GET/POST/DELETE /api/remote/agent`, `GET /api/remote/agent/logs`
+  (dashboard-auth).
+
+## Cloud Agent Sessions
+
+`src/lib/remote/sessions.js` + `/api/v1/agent/sessions*` (API-key auth) run
+agent sessions on the 9Router machine:
+
+- A session binds to a workspace copy (`~/.9router/remote/workspaces`) and a
+  harness CLI (`claude` preferred, `opencode` fallback) spawned with the
+  harness env pointed at the local 9Router (`ANTHROPIC_BASE_URL`,
+  `OPENAI_BASE_URL`, API key), so its models come from 9Router
+  providers/combos/pools.
+- `claude -p --output-format stream-json --include-partial-messages` output is
+  parsed into SSE events (`text`, `thinking`, `tool`, `result`, `done`); the
+  transcript and harness session id are persisted, so sessions survive client
+  disconnects.
+- `--resume <id>` continues a session and `--resume <id> --fork-session` backs
+  the fork endpoint; stop kills the running harness.
+- The VS Code bridge registers this as a native chat session type (`9router`)
+  through the `chatSessionsProvider` proposed API: session list, fork, model
+  option group and streaming markdown are all built-in UI, which gives the
+  same "continue elsewhere" experience as cloud sessions but on this host.
+
+## Remote Workspace Tunnel (VS Code harness on this machine)
+
+`code tunnel` (VS Code Server + tunnel) is managed from `/dashboard/remote`:
+
+- `src/lib/remote/tunnel.js` starts/stops `code tunnel --name <host>
+  --accept-server-license-terms` (or `tunnel service install` for an
+  always-on service), logs to `~/.9router/remote/tunnel.log` and surfaces the
+  `https://vscode.dev/tunnel/<name>` URL plus the GitHub device code from the
+  log. API: `/api/remote/tunnel` (dashboard) and `/api/v1/remote/tunnel`
+  (API-key).
+- Connecting a client to that tunnel runs **VS Code Server and the extension
+  host on this machine**, so the normal chat harness — tools, terminal, MCP
+  servers, model picker — executes here against the local workspace copies.
+- The bridges prefer the workspace extension host (`extensionKind:
+  ["workspace", "ui"]`), so in a remote window they run on this machine and
+  serve this machine's 9Router models. `9Router Bridge: Add This Machine as
+  Provider` writes a group with `baseUrl: http://127.0.0.1:20128/v1` for the
+  window that runs it (remote or local).
+- The Agent Host path (`code agent host --tunnel`) remains for the Agents
+  window harnesses (Copilot/Claude/Codex) with handoff support.
 
 ## OAuth Onboarding and Token Refresh Lifecycle
 
@@ -418,6 +630,7 @@ flowchart LR
 ### Route and API Modules
 
 - `src/app/api/v1/*`, `src/app/api/v1beta/*`: compatibility APIs
+- `src/app/api/v1/{providers,combos,pools,bridge}`: bridge discovery APIs
 - `src/app/api/providers*`: provider CRUD, validation, testing
 - `src/app/api/provider-nodes*`: custom compatible node management
 - `src/app/api/oauth/*`: OAuth/device-code flows
