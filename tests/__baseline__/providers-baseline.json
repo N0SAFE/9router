@@ -742,8 +742,8 @@
     "format": "openai"
   },
   "ollama-local": {
-    "baseUrl": "http://localhost:11434/api/chat",
-    "format": "ollama"
+    "baseUrl": "http://localhost:11434/v1/chat/completions",
+    "format": "openai"
   },
   "ollama": {
     "baseUrl": "https://ollama.com/api/chat",
@@ -1303,6 +1303,15 @@
     "format": "openai",
     "authType": "cookie"
   },
+  "mammouth": {
+    "baseUrl": "https://api.mammouth.ai/v1/chat/completions",
+    "validateUrl": "https://api.mammouth.ai/v1/models",
+    "thinkingFormat": "openai",
+    "usage": {
+      "url": "https://api.mammouth.ai/key/info"
+    },
+    "format": "openai"
+  },
   "gemini-web": {
     "baseUrl": "https://gemini.google.com/app",
     "format": "openai",
@@ -1464,8 +1473,10 @@
         "auth": {
           "combined": true,
           "header": "x-api-key",
-          "scheme": "raw"
-        }
+          "scheme": "raw",
+          "anthropicVersion": true
+        },
+        "thinkingFormat": "claude-adaptive"
       },
       {
         "format": "openai-responses",
@@ -1505,5 +1516,13 @@
     "clientId": "680186431664-n77kagmc2shlutibutg718vdv027dpl1.apps.googleusercontent.com",
     "clientSecret": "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",
     "tokenUrl": "https://oauth2.googleapis.com/token"
+  ,
+  "llamacpp": {
+    "baseUrl": "http://localhost:8080/v1/chat/completions",
+    "format": "openai"
+  },
+  "vllm": {
+    "baseUrl": "http://localhost:8000/v1/chat/completions",
+    "format": "openai"
   }
 }
