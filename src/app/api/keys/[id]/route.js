@@ -3,6 +3,7 @@ import { deleteApiKey, getApiKeyById, updateApiKey } from "@/lib/localDb";
 import { validateKeyAccessInput } from "@/shared/utils/keyAccess.js";
 import { validateKeyLimitInput } from "@/shared/utils/keyLimits.js";
 import { API_KEY_NAME_MAX_LENGTH, API_KEY_NOTE_MAX_LENGTH } from "@/shared/constants/apiKeys.js";
+import { validatePolicy } from "@/lib/keys/policy.js";
 
 // GET /api/keys/[id] - Get single key
 export async function GET(request, { params }) {
@@ -19,12 +20,12 @@ export async function GET(request, { params }) {
   }
 }
 
-// PUT /api/keys/[id] - Update key
+// PUT /api/keys/[id] - Update key (isActive, name and/or access policies)
 export async function PUT(request, { params }) {
   try {
     const { id } = await params;
     const body = await request.json();
-    const { isActive, access, name, note } = body;
+    const { isActive, access, name, note, policies } = body;
 
     const existing = await getApiKeyById(id);
     if (!existing) {
@@ -61,6 +62,18 @@ export async function PUT(request, { params }) {
     const limits = validateKeyLimitInput(body);
     if (!limits.ok) return NextResponse.json({ error: limits.error }, { status: 400 });
     Object.assign(updateData, limits.value);
+
+    if (policies !== undefined) {
+      if (policies === null) {
+        updateData.policies = null;
+      } else {
+        const { policy, errors } = validatePolicy(policies);
+        if (errors.length > 0) {
+          return NextResponse.json({ error: "Invalid policy", details: errors }, { status: 400 });
+        }
+        updateData.policies = policy;
+      }
+    }
 
     const updated = await updateApiKey(id, updateData);
 
